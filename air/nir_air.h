@@ -128,6 +128,8 @@ struct air_vertex_attribute {
    const char *function_constant;
 };
 
+#define AIR_GRID_SIZE_BUFFER 31
+
 struct air_shader_info {
    mesa_shader_stage stage;
    const char *entry_point;

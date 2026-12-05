@@ -1,0 +1,4 @@
+option('mettle_build', type : 'string', value : '',
+       description : 'Directory holding libmettle.so')
+option('metal_cpp', type : 'string', value : '',
+       description : 'Directory holding Apple metal-cpp, to build the tests')

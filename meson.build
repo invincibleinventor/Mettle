@@ -10,12 +10,26 @@ mettle_deps = [
 
 libmettle = static_library(
   'mettle',
-  files('src/mettle.c'),
+  files('src/mettle.c', 'src/scratch.c', 'src/phis.c', 'src/msl.c'),
+  c_args : ['-DMETTLE_MSL_INCLUDE="@0@"'.format(meson.current_source_dir() / 'msl/include')],
   include_directories : [
     inc_mettle, inc_include, inc_src, inc_gallium, inc_gallium_aux,
     inc_gallium_drivers, inc_gallium_winsys,
   ],
   dependencies : mettle_deps,
+  build_by_default : false,
+)
+
+libmettle_shared = shared_library(
+  'mettle',
+  link_whole : libmettle,
+  link_with : [
+    libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+    libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+  ],
+  dependencies : [idep_air, idep_nir, idep_mesautil, idep_xmlconfig, dep_libdrm],
+  link_args : ['-Wl,--version-script,' + meson.current_source_dir() / 'src/mettle.sym'],
+  link_depends : files('src/mettle.sym'),
   build_by_default : false,
 )
 
@@ -32,5 +46,26 @@ executable(
   'mettle-vecadd',
   files('tests/vecadd.c'),
   dependencies : idep_mettle,
+  build_by_default : false,
+)
+
+executable(
+  'mettle-compile',
+  files('tests/compile_all.c'),
+  dependencies : idep_mettle,
+  build_by_default : false,
+)
+
+executable(
+  'mettle-mlx-kernels',
+  files('tests/mlx_kernels.c'),
+  dependencies : [idep_mettle, dep_m],
+  build_by_default : false,
+)
+
+executable(
+  'mettle-msl',
+  files('tests/msl_compile.c'),
+  dependencies : [idep_mettle],
   build_by_default : false,
 )

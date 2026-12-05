@@ -16,6 +16,7 @@ enum air_ptr_class {
    AIR_PTR_NONE,
    AIR_PTR_UBO,
    AIR_PTR_SSBO,
+   AIR_PTR_GLOBAL,
    AIR_PTR_SHARED,
    AIR_PTR_SCRATCH,
    AIR_PTR_CONSTANT_DATA,
@@ -141,6 +142,7 @@ struct air_ctx {
 
    unsigned scratch_size;
    unsigned shared_size;
+   nir_load_const_instr *threadgroup_base;
 
    struct hash_table *globals;
 
@@ -157,6 +159,9 @@ void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);
 nir_def *air_get_ssa(struct air_ctx *c, const struct air_value *v);
 
 unsigned air_nir_bit_size(struct air_ctx *c, const struct air_type *t);
+bool air_type_is_bfloat(const struct air_type *t);
+nir_def *air_bfloat_to_f32(struct air_ctx *c, nir_def *x);
+nir_def *air_f32_to_bfloat(struct air_ctx *c, nir_def *x);
 unsigned air_nir_components(const struct air_type *t);
 
 void air_note(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);

@@ -116,6 +116,9 @@ air_nir_bit_size(struct air_ctx *c, const struct air_type *t)
 {
    unsigned bits = air_type_bit_size(air_type_scalar(t));
 
+   if (air_type_scalar(t)->kind == AIR_TYPE_INT && bits > 1 && bits < 64)
+      return bits <= 8 ? 8 : bits <= 16 ? 16 : bits <= 32 ? 32 : 64;
+
    if (bits != 1 && bits != 8 && bits != 16 && bits != 32 && bits != 64) {
       if (!bits)
          air_error(c, "instruction: %s where a number belongs, which has no single "
@@ -131,10 +134,35 @@ air_nir_bit_size(struct air_ctx *c, const struct air_type *t)
    return bits;
 }
 
+bool
+air_type_is_bfloat(const struct air_type *t)
+{
+   return t && air_type_scalar(t)->kind == AIR_TYPE_BFLOAT;
+}
+
+nir_def *
+air_bfloat_to_f32(struct air_ctx *c, nir_def *x)
+{
+   return nir_ishl_imm(&c->b, nir_u2u32(&c->b, x), 16);
+}
+
+nir_def *
+air_f32_to_bfloat(struct air_ctx *c, nir_def *x)
+{
+   nir_builder *b = &c->b;
+   nir_def *bits = nir_f2f32(b, x);
+   nir_def *lsb = nir_iand_imm(b, nir_ushr_imm(b, bits, 16), 1);
+   nir_def *rounded = nir_ushr_imm(b, nir_iadd(b, bits, nir_iadd_imm(b, lsb, 0x7fff)), 16);
+   nir_def *quiet = nir_ior_imm(b, nir_ushr_imm(b, bits, 16), 0x40);
+   return nir_u2u16(b, nir_bcsel(b, nir_fneu(b, bits, bits), quiet, rounded));
+}
+
 unsigned
 air_nir_components(const struct air_type *t)
 {
-   return t->kind == AIR_TYPE_VECTOR ? t->count : 1;
+   if (t->kind != AIR_TYPE_VECTOR)
+      return 1;
+   return t->count == 64 ? 2 : t->count;
 }
 
 static const struct glsl_type *
@@ -270,10 +298,37 @@ air_get_ssa(struct air_ctx *c, const struct air_value *v)
    return val->def;
 }
 
+static unsigned
+odd_int_bits(const struct air_type *t)
+{
+   t = air_type_scalar(t);
+   if (t->kind != AIR_TYPE_INT)
+      return 0;
+   unsigned n = t->bits;
+   return n == 1 || n == 8 || n == 16 || n == 32 || n == 64 ? 0 : n;
+}
+
+static nir_def *
+int_mask(struct air_ctx *c, nir_def *x, unsigned n)
+{
+   return n ? nir_iand_imm(&c->b, x, BITFIELD64_MASK(n)) : x;
+}
+
+static nir_def *
+int_sext(struct air_ctx *c, nir_def *x, unsigned n)
+{
+   if (!n)
+      return x;
+   unsigned shift = x->bit_size - n;
+   return nir_ishr_imm(&c->b, nir_ishl_imm(&c->b, x, shift), shift);
+}
+
 static nir_def *
 scalar_constant(struct air_ctx *c, const struct air_type *t, uint64_t bits)
 {
    unsigned n = air_type_bit_size(t);
+   if (odd_int_bits(t))
+      return nir_imm_intN_t(&c->b, bits & BITFIELD64_MASK(n), air_nir_bit_size(c, t));
    if (t->kind == AIR_TYPE_INT && t->bits == 1)
       return nir_imm_bool(&c->b, bits & 1);
    if (air_type_is_float(t)) {
@@ -348,12 +403,13 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
    case AIR_CONST_AGGREGATE: {
       if (t->kind == AIR_TYPE_VECTOR) {
          nir_def *comps[NIR_MAX_VEC_COMPONENTS];
-         if (k->num_elems > NIR_MAX_VEC_COMPONENTS)
+         unsigned ne = MIN2(k->num_elems, air_nir_components(t));
+         if (ne > NIR_MAX_VEC_COMPONENTS)
             return air_error(c, "instruction: a vector constant of %u elements", k->num_elems), NULL;
-         for (unsigned i = 0; i < k->num_elems; i++)
+         for (unsigned i = 0; i < ne; i++)
             if (!(comps[i] = air_get_ssa(c, k->elems[i])))
                return NULL;
-         return air_val_ssa(c, nir_vec(&c->b, comps, k->num_elems));
+         return air_val_ssa(c, nir_vec(&c->b, comps, ne));
       }
       struct air_val *v = air_val_agg(c, k->num_elems);
       for (unsigned i = 0; i < k->num_elems; i++)
@@ -368,11 +424,12 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
          return air_error(c, "instruction: a data constant of a struct type"), NULL;
       if (t->kind == AIR_TYPE_VECTOR) {
          nir_def *comps[NIR_MAX_VEC_COMPONENTS];
-         if (k->num_elems > NIR_MAX_VEC_COMPONENTS)
+         unsigned ne = MIN2(k->num_elems, air_nir_components(t));
+         if (ne > NIR_MAX_VEC_COMPONENTS)
             return air_error(c, "instruction: a vector constant of %u elements", k->num_elems), NULL;
-         for (unsigned i = 0; i < k->num_elems; i++)
+         for (unsigned i = 0; i < ne; i++)
             comps[i] = reinterpret_float(c, et, scalar_constant(c, et, k->data[i]));
-         return air_val_ssa(c, nir_vec(&c->b, comps, k->num_elems));
+         return air_val_ssa(c, nir_vec(&c->b, comps, ne));
       }
       struct air_val *v = air_val_agg(c, k->num_elems);
       for (unsigned i = 0; i < k->num_elems; i++)
@@ -439,10 +496,18 @@ air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes)
 {
    if (!bytes)
       return ptr;
+   if (ptr.class == AIR_PTR_GLOBAL) {
+      if (bytes->bit_size != 64)
+         bytes = nir_i2i64(&c->b, bytes);
+      ptr.offset = ptr.offset ? nir_iadd(&c->b, ptr.offset, bytes) : bytes;
+      return ptr;
+   }
    if (!ptr.offset) {
       ptr.offset = bytes;
       return ptr;
    }
+   if (bytes->bit_size != ptr.offset->bit_size)
+      bytes = nir_u2uN(&c->b, bytes, ptr.offset->bit_size);
 
    if (nir_src_is_const(nir_src_for_ssa(ptr.offset)) &&
        nir_src_is_const(nir_src_for_ssa(bytes)) &&
@@ -460,7 +525,108 @@ air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes)
 static nir_def *
 ptr_offset(struct air_ctx *c, struct air_ptr ptr)
 {
-   return ptr.offset ? ptr.offset : nir_imm_int(&c->b, 0);
+   if (ptr.offset)
+      return ptr.offset;
+   return ptr.class == AIR_PTR_GLOBAL ? nir_imm_int64(&c->b, 0) : nir_imm_int(&c->b, 0);
+}
+
+static bool
+addrspace_is_address(unsigned as)
+{
+   return as == 1 || as == 2 || as == 3;
+}
+
+static bool
+ptr_is_address(const struct air_ptr *p)
+{
+   return p->class == AIR_PTR_GLOBAL || p->class == AIR_PTR_SHARED ||
+          p->class == AIR_PTR_SCRATCH || p->class == AIR_PTR_NONE;
+}
+
+static bool
+scratch_rooted(const struct air_value *v, const struct air_inst **seen,
+               unsigned *num_seen, unsigned depth)
+{
+   const struct air_inst *in = air_value_as_inst(v);
+   if (!in || depth > 64)
+      return false;
+
+   switch (in->op) {
+   case AIR_OP_ALLOCA:
+      return !(in->aux_type && in->aux_type->kind == AIR_TYPE_ARRAY &&
+               in->aux_type->elem && in->aux_type->elem->kind == AIR_TYPE_POINTER);
+   case AIR_OP_GEP:
+      return scratch_rooted(in->operands[0], seen, num_seen, depth + 1);
+   case AIR_OP_CAST:
+      return (in->sub == AIR_CAST_BITCAST || in->sub == AIR_CAST_ADDRSPACECAST) &&
+             scratch_rooted(in->operands[0], seen, num_seen, depth + 1);
+   case AIR_OP_SELECT:
+      return scratch_rooted(in->operands[1], seen, num_seen, depth + 1) &&
+             scratch_rooted(in->operands[2], seen, num_seen, depth + 1);
+   case AIR_OP_PHI:
+      for (unsigned i = 0; i < *num_seen; i++)
+         if (seen[i] == in)
+            return true;
+      if (*num_seen >= 64)
+         return false;
+      seen[(*num_seen)++] = in;
+      for (unsigned i = 0; i < in->num_operands; i++)
+         if (!scratch_rooted(in->operands[i], seen, num_seen, depth + 1))
+            return false;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+phi_is_address(const struct air_inst *in)
+{
+   unsigned as = in->base.type->addrspace;
+   if (addrspace_is_address(as))
+      return true;
+   if (as != 0)
+      return false;
+   const struct air_inst *seen[64];
+   unsigned num_seen = 0;
+   return scratch_rooted(&in->base, seen, &num_seen, 0);
+}
+
+static nir_def *
+air_ptr_to_int(struct air_ctx *c, const struct air_val *v)
+{
+   if (v->kind != AIR_VAL_PTR || !ptr_is_address(&v->ptr))
+      return air_error(c, "instruction: the address of a pointer that has none"), NULL;
+   if (v->ptr.class == AIR_PTR_NONE)
+      return nir_imm_int64(&c->b, 0);
+   return nir_u2u64(&c->b, ptr_offset(c, v->ptr));
+}
+
+static struct air_ptr
+air_int_to_ptr(struct air_ctx *c, nir_def *x, const struct air_type *t)
+{
+   struct air_ptr p = { .pointee = t->elem };
+   if (t->addrspace == 0) {
+      p.class = AIR_PTR_SCRATCH;
+      p.offset = nir_u2u32(&c->b, x);
+   } else if (t->addrspace == 3) {
+      p.class = AIR_PTR_SHARED;
+      p.offset = nir_u2u32(&c->b, x);
+   } else {
+      p.class = AIR_PTR_GLOBAL;
+      p.offset = nir_u2u64(&c->b, x);
+   }
+   return p;
+}
+
+static nir_def *
+ptr_phi_value(struct air_ctx *c, const struct air_val *v, unsigned addrspace)
+{
+   if (v->kind != AIR_VAL_PTR || !ptr_is_address(&v->ptr))
+      return air_error(c, "instruction: a phi of pointers one of whose operands is "
+                          "not an address"), NULL;
+   nir_def *x = air_ptr_to_int(c, v);
+   return addrspace == 3 || addrspace == 0 ? nir_u2u32(&c->b, x) : x;
 }
 
 nir_def *
@@ -487,6 +653,9 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
    case AIR_PTR_SSBO:
       res = nir_load_ssbo(&c->b, comps, bits, nir_imm_int(&c->b, ptr.binding), off,
                           .align_mul = align, .align_offset = 0);
+      break;
+   case AIR_PTR_GLOBAL:
+      res = nir_load_global(&c->b, comps, bits, off, .align_mul = align);
       break;
    case AIR_PTR_SHARED:
       res = nir_load_shared(&c->b, comps, bits, off, .base = 0, .align_mul = align);
@@ -548,6 +717,10 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
    case AIR_PTR_SSBO:
       nir_store_ssbo(&c->b, value, nir_imm_int(&c->b, ptr.binding), off,
                      .write_mask = BITFIELD_MASK(comps), .align_mul = align);
+      return true;
+   case AIR_PTR_GLOBAL:
+      nir_store_global(&c->b, value, off, .write_mask = BITFIELD_MASK(comps),
+                       .align_mul = align);
       return true;
    case AIR_PTR_SHARED:
       nir_store_shared(&c->b, value, off, .base = 0, .write_mask = BITFIELD_MASK(comps),
@@ -742,7 +915,7 @@ enum air_sysval {
    AIR_SV_THREAD_POS_GRID, AIR_SV_THREAD_POS_TG, AIR_SV_TG_POS_GRID,
    AIR_SV_THREADS_PER_TG, AIR_SV_TGS_PER_GRID, AIR_SV_THREAD_INDEX_TG,
    AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
-   AIR_SV_SIMDS_PER_TG,
+   AIR_SV_SIMDS_PER_TG, AIR_SV_QUAD_LANE, AIR_SV_QUAD_INDEX, AIR_SV_QUADS_PER_TG,
 };
 
 static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
@@ -765,6 +938,9 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
    { "air.simdgroup_index_in_threadgroup", AIR_SV_SIMD_INDEX },
    { "air.threads_per_simdgroup", AIR_SV_SIMD_WIDTH },
    { "air.simdgroups_per_threadgroup", AIR_SV_SIMDS_PER_TG },
+   { "air.thread_index_in_quadgroup", AIR_SV_QUAD_LANE },
+   { "air.quadgroup_index_in_threadgroup", AIR_SV_QUAD_INDEX },
+   { "air.quadgroups_per_threadgroup", AIR_SV_QUADS_PER_TG },
 };
 
 static nir_def *
@@ -787,13 +963,29 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    case AIR_SV_THREADS_PER_TG: return nir_load_workgroup_size(&c->b);
    case AIR_SV_TGS_PER_GRID: return nir_load_num_workgroups(&c->b);
    case AIR_SV_THREAD_INDEX_TG: return nir_load_local_invocation_index(&c->b);
-   case AIR_SV_THREADS_PER_GRID:
-      return nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b));
+   case AIR_SV_THREADS_PER_GRID: {
+      c->nir->info.num_ssbos = MAX2(c->nir->info.num_ssbos, AIR_GRID_SIZE_BUFFER + 1);
+      nir_def *grid = nir_load_ssbo_address(&c->b, 1, 64, nir_imm_int(&c->b, AIR_GRID_SIZE_BUFFER),
+                                            nir_imm_int(&c->b, 0));
+      return nir_load_global(&c->b, 3, 32, grid, .align_mul = 16,
+                             .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   }
    case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
    case AIR_SV_SIMD_INDEX: return nir_load_subgroup_id(&c->b);
    case AIR_SV_SIMD_WIDTH: return nir_load_subgroup_size(&c->b);
 
    case AIR_SV_SIMDS_PER_TG: return nir_load_num_subgroups(&c->b);
+   case AIR_SV_QUAD_LANE:
+      return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
+   case AIR_SV_QUAD_INDEX:
+      return nir_ushr_imm(&c->b, nir_load_local_invocation_index(&c->b), 2);
+   case AIR_SV_QUADS_PER_TG: {
+      nir_def *size = nir_load_workgroup_size(&c->b);
+      nir_def *threads = nir_imul(&c->b, nir_imul(&c->b, nir_channel(&c->b, size, 0),
+                                                   nir_channel(&c->b, size, 1)),
+                                  nir_channel(&c->b, size, 2));
+      return nir_ushr_imm(&c->b, nir_iadd_imm(&c->b, threads, 3), 2);
+   }
    }
    return NULL;
 }
@@ -1394,8 +1586,13 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       struct air_ptr p = { .binding = index, .pointee = t->elem };
       enum air_resource_kind rk;
       switch (as) {
-      case 1: p.class = AIR_PTR_SSBO; rk = AIR_RESOURCE_DEVICE_BUFFER; break;
-      case 2: p.class = AIR_PTR_UBO; rk = AIR_RESOURCE_CONSTANT_BUFFER; break;
+      case 1:
+      case 2:
+         p.class = AIR_PTR_GLOBAL;
+         p.offset = nir_load_ssbo_address(&c->b, 1, 64, nir_imm_int(&c->b, index),
+                                          nir_imm_int(&c->b, 0));
+         rk = as == 1 ? AIR_RESOURCE_DEVICE_BUFFER : AIR_RESOURCE_CONSTANT_BUFFER;
+         break;
       case 3:
          p.class = AIR_PTR_SHARED;
          rk = AIR_RESOURCE_THREADGROUP_BUFFER;
@@ -1403,6 +1600,10 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          if (index != 0)
             return air_error(c, "interface: a second threadgroup buffer (index %u)",
                              (unsigned)index);
+
+         if (!c->threadgroup_base)
+            c->threadgroup_base = nir_def_as_load_const(nir_imm_int(&c->b, 0));
+         p.offset = &c->threadgroup_base->def;
          break;
       default:
          return air_error(c, "interface: a buffer in address space %u", (unsigned)as);
@@ -1710,6 +1911,14 @@ load_through_choice(struct air_ctx *c, struct air_val *v, const struct air_type 
    return nir_bcsel(&c->b, v->def, a, b);
 }
 
+static nir_def *
+gep_index(struct air_ctx *c, const struct air_ptr *p, nir_def *idx, uint64_t stride)
+{
+   if (p->class == AIR_PTR_GLOBAL)
+      return nir_imul_imm(&c->b, nir_i2i64(&c->b, idx), stride);
+   return nir_imul_imm(&c->b, nir_u2u32(&c->b, idx), stride);
+}
+
 static bool
 gep_into(struct air_ctx *c, struct air_val *base, const struct air_inst *in,
          struct air_val **out)
@@ -1735,7 +1944,7 @@ gep_into(struct air_ctx *c, struct air_val *base, const struct air_inst *in,
       nir_def *first = air_get_ssa(c, in->operands[1]);
       if (!first)
          return false;
-      p = air_ptr_add(c, p, nir_imul_imm(&c->b, nir_u2u32(&c->b, first), stride));
+      p = air_ptr_add(c, p, gep_index(c, &p, first, stride));
    }
 
    for (unsigned i = 2; i < in->num_operands; i++) {
@@ -1756,7 +1965,7 @@ gep_into(struct air_ctx *c, struct air_val *base, const struct air_inst *in,
       } else if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_VECTOR) {
          uint64_t es = t->kind == AIR_TYPE_ARRAY ? air_type_alloc_size(c->m, t->elem)
                                                  : MAX2(air_type_bit_size(t->elem) / 8, 1);
-         p = air_ptr_add(c, p, nir_imul_imm(&c->b, nir_u2u32(&c->b, idx), es));
+         p = air_ptr_add(c, p, gep_index(c, &p, idx, es));
          t = t->elem;
       } else {
          return air_error(c, "instruction: getelementptr into a scalar");
@@ -1821,7 +2030,21 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
    if (!x || !y)
       return false;
    bool is_float = air_type_is_float(air_type_scalar(in->base.type));
+   unsigned odd = odd_int_bits(in->base.type);
    nir_def *res;
+
+   if (odd && (in->sub == AIR_BINOP_SDIV || in->sub == AIR_BINOP_SREM ||
+               in->sub == AIR_BINOP_ASHR)) {
+      x = int_sext(c, x, odd);
+      if (in->sub != AIR_BINOP_ASHR)
+         y = int_sext(c, y, odd);
+   }
+
+   bool bfloat = is_float && air_type_is_bfloat(in->base.type);
+   if (bfloat) {
+      x = air_bfloat_to_f32(c, x);
+      y = air_bfloat_to_f32(c, y);
+   }
 
    uint32_t was_exact = c->b.fp_math_ctrl;
    if (is_float)
@@ -1846,7 +2069,9 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
       return air_error(c, "instruction: binary operator %u", in->sub);
    }
    c->b.fp_math_ctrl = was_exact;
-   air_set(c, &in->base, air_val_ssa(c, res));
+   if (bfloat)
+      res = air_f32_to_bfloat(c, res);
+   air_set(c, &in->base, air_val_ssa(c, int_mask(c, res, odd)));
    return true;
 }
 
@@ -1855,6 +2080,25 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
 {
    const struct air_type *dt = in->base.type;
    const struct air_type *st = in->operands[0]->type;
+
+   if (in->sub == AIR_CAST_PTRTOINT) {
+      struct air_val *v = air_get(c, in->operands[0]);
+      if (!v)
+         return false;
+      nir_def *a = air_ptr_to_int(c, v);
+      if (!a)
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, nir_u2uN(&c->b, a, air_nir_bit_size(c, dt))));
+      return true;
+   }
+
+   if (in->sub == AIR_CAST_INTTOPTR && addrspace_is_address(dt->addrspace)) {
+      nir_def *x = air_get_ssa(c, in->operands[0]);
+      if (!x)
+         return false;
+      air_set(c, &in->base, air_val_ptr(c, air_int_to_ptr(c, x, dt)));
+      return true;
+   }
 
    if (in->sub == AIR_CAST_BITCAST && dt->kind == AIR_TYPE_POINTER) {
       struct air_val *v = air_get(c, in->operands[0]);
@@ -1874,10 +2118,26 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
    if (!x)
       return false;
    unsigned bits = air_nir_bit_size(c, dt);
+   if (in->sub == AIR_CAST_SEXT || in->sub == AIR_CAST_SITOFP)
+      x = int_sext(c, x, odd_int_bits(st));
+
+   bool from_bfloat = in->sub != AIR_CAST_BITCAST && air_type_is_bfloat(st);
+   bool to_bfloat = in->sub != AIR_CAST_BITCAST && air_type_is_bfloat(dt);
+   if (from_bfloat) {
+      x = air_bfloat_to_f32(c, x);
+      if (to_bfloat) {
+         air_set(c, &in->base, air_val_ssa(c, air_f32_to_bfloat(c, x)));
+         return true;
+      }
+   }
+   if (to_bfloat)
+      bits = 32;
+
    nir_def *res;
    switch (in->sub) {
    case AIR_CAST_TRUNC:
-      res = bits == 1 ? nir_i2b(&c->b, nir_iand_imm(&c->b, x, 1)) : nir_u2uN(&c->b, x, bits);
+      res = bits == 1 ? nir_i2b(&c->b, nir_iand_imm(&c->b, x, 1))
+                      : int_mask(c, nir_u2uN(&c->b, x, bits), odd_int_bits(dt));
       break;
    case AIR_CAST_ZEXT:
       res = x->bit_size == 1 ? nir_b2iN(&c->b, x, bits) : nir_u2uN(&c->b, x, bits);
@@ -1907,15 +2167,18 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
          res = nir_unpack_32_2x16(&c->b, x);
       else if (sn == 2 && sb == 16 && dn == 1 && db == 32)
          res = nir_pack_32_2x16(&c->b, x);
+      else if (dn * db == sn * sb && dn <= NIR_MAX_VEC_COMPONENTS)
+         res = nir_extract_bits(&c->b, &x, 1, 0, dn, db);
       else
-         return air_error(c, "instruction: a bitcast from %u x %u bits to %u x %u bits, "
-                             "which is a repacking this frontend does not do",
+         return air_error(c, "instruction: a bitcast from %u x %u bits to %u x %u bits",
                           sn, sb, dn, db);
       break;
    }
    default:
       return air_error(c, "instruction: cast %u", in->sub);
    }
+   if (to_bfloat)
+      res = air_f32_to_bfloat(c, res);
    air_set(c, &in->base, air_val_ssa(c, res));
    return true;
 }
@@ -1923,10 +2186,27 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
 static bool
 translate_cmp(struct air_ctx *c, const struct air_inst *in)
 {
-   nir_def *x = air_get_ssa(c, in->operands[0]);
-   nir_def *y = air_get_ssa(c, in->operands[1]);
+   nir_def *x, *y;
+   if (in->operands[0]->type->kind == AIR_TYPE_POINTER) {
+      struct air_val *a = air_get(c, in->operands[0]);
+      struct air_val *b = air_get(c, in->operands[1]);
+      x = a ? air_ptr_to_int(c, a) : NULL;
+      y = b ? air_ptr_to_int(c, b) : NULL;
+   } else {
+      x = air_get_ssa(c, in->operands[0]);
+      y = air_get_ssa(c, in->operands[1]);
+   }
    if (!x || !y)
       return false;
+   if (air_type_is_bfloat(in->operands[0]->type)) {
+      x = air_bfloat_to_f32(c, x);
+      y = air_bfloat_to_f32(c, y);
+   }
+   unsigned odd = odd_int_bits(in->operands[0]->type);
+   bool is_signed = in->sub == AIR_ICMP_SGT || in->sub == AIR_ICMP_SGE ||
+                    in->sub == AIR_ICMP_SLT || in->sub == AIR_ICMP_SLE;
+   nir_def *sx = is_signed ? int_sext(c, x, odd) : x;
+   nir_def *sy = is_signed ? int_sext(c, y, odd) : y;
    nir_def *res;
    switch (in->sub) {
    case AIR_FCMP_OEQ: case AIR_FCMP_UEQ: res = nir_feq(&c->b, x, y); break;
@@ -1945,10 +2225,10 @@ translate_cmp(struct air_ctx *c, const struct air_inst *in)
    case AIR_ICMP_UGE: res = nir_uge(&c->b, x, y); break;
    case AIR_ICMP_ULT: res = nir_ult(&c->b, x, y); break;
    case AIR_ICMP_ULE: res = nir_uge(&c->b, y, x); break;
-   case AIR_ICMP_SGT: res = nir_ilt(&c->b, y, x); break;
-   case AIR_ICMP_SGE: res = nir_ige(&c->b, x, y); break;
-   case AIR_ICMP_SLT: res = nir_ilt(&c->b, x, y); break;
-   case AIR_ICMP_SLE: res = nir_ige(&c->b, y, x); break;
+   case AIR_ICMP_SGT: res = nir_ilt(&c->b, sy, sx); break;
+   case AIR_ICMP_SGE: res = nir_ige(&c->b, sx, sy); break;
+   case AIR_ICMP_SLT: res = nir_ilt(&c->b, sx, sy); break;
+   case AIR_ICMP_SLE: res = nir_ige(&c->b, sy, sx); break;
    default:
       return air_error(c, "instruction: comparison %u", in->sub);
    }
@@ -2060,7 +2340,9 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       nir_def *x = air_get_ssa(c, in->operands[0]);
       if (!x)
          return false;
-      air_set(c, &in->base, air_val_ssa(c, nir_fneg(&c->b, x)));
+      nir_def *r = air_type_is_bfloat(in->base.type) ? nir_ixor_imm(&c->b, x, 0x8000)
+                                                     : nir_fneg(&c->b, x);
+      air_set(c, &in->base, air_val_ssa(c, r));
       return true;
    }
    case AIR_OP_CAST:
@@ -2099,6 +2381,18 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
             return false;
          if (pc->num_components != 1)
             return air_error(c, "instruction: a vector select between pointers");
+         if (pa->kind == AIR_VAL_PTR && pb->kind == AIR_VAL_PTR &&
+             ptr_is_address(&pa->ptr) && ptr_is_address(&pb->ptr) &&
+             addrspace_is_address(in->base.type->addrspace)) {
+            nir_def *xa = ptr_phi_value(c, pa, in->base.type->addrspace);
+            nir_def *xb = ptr_phi_value(c, pb, in->base.type->addrspace);
+            if (!xa || !xb)
+               return false;
+            air_set(c, &in->base,
+                    air_val_ptr(c, air_int_to_ptr(c, nir_bcsel(&c->b, pc, xa, xb),
+                                                  in->base.type)));
+            return true;
+         }
          air_set(c, &in->base, air_val_ptr_select(c, pc, pa, pb));
          return true;
       }
@@ -2130,9 +2424,9 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          air_set(c, &in->base, air_val_ssa(c, nir_vector_insert(&c->b, v, x, nir_u2u32(&c->b, i))));
          return true;
       }
+      uint64_t at = nir_src_as_uint(nir_src_for_ssa(i));
       air_set(c, &in->base,
-              air_val_ssa(c, nir_vector_insert_imm(&c->b, v, x,
-                                                   nir_src_as_uint(nir_src_for_ssa(i)))));
+              air_val_ssa(c, at < v->num_components ? nir_vector_insert_imm(&c->b, v, x, at) : v));
       return true;
    }
    case AIR_OP_SHUFFLEVEC: {
@@ -2142,6 +2436,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       if (!x || !y || !mv)
          return false;
       unsigned n = air_nir_components(in->base.type);
+      const struct air_type *xt = in->operands[0]->type;
+      int64_t xn = xt->kind == AIR_TYPE_VECTOR ? (int64_t)xt->count : 1;
       nir_def *comps[NIR_MAX_VEC_COMPONENTS];
       if (n > NIR_MAX_VEC_COMPONENTS)
          return air_error(c, "instruction: a shuffle of %u components", n);
@@ -2175,10 +2471,13 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          }
          if (undef) {
             comps[i] = nir_undef(&c->b, 1, x->bit_size);
-         } else if (sel < x->num_components) {
-            comps[i] = nir_channel(&c->b, x, sel);
-         } else if (sel - x->num_components < y->num_components) {
-            comps[i] = nir_channel(&c->b, y, sel - x->num_components);
+         } else if (sel < xn) {
+            comps[i] = sel < x->num_components ? nir_channel(&c->b, x, sel)
+                                               : nir_undef(&c->b, 1, x->bit_size);
+         } else if (sel - xn < y->num_components) {
+            comps[i] = nir_channel(&c->b, y, sel - xn);
+         } else if (sel - xn < xn) {
+            comps[i] = nir_undef(&c->b, 1, x->bit_size);
          } else {
             return air_error(c, "instruction: a shuffle index past its inputs");
          }
@@ -2280,6 +2579,15 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          air_set(c, &in->base, res);
          return true;
       }
+      if (in->base.type->kind == AIR_TYPE_POINTER &&
+          addrspace_is_address(in->base.type->addrspace)) {
+         static const struct air_type u64 = { .kind = AIR_TYPE_INT, .bits = 64 };
+         nir_def *a = air_load_ptr(c, p->ptr, &u64, in->align);
+         if (!a)
+            return false;
+         air_set(c, &in->base, air_val_ptr(c, air_int_to_ptr(c, a, in->base.type)));
+         return true;
+      }
       nir_def *res = air_load_ptr(c, p->ptr, in->base.type, in->align);
       if (!res)
          return false;
@@ -2301,13 +2609,11 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       struct air_val *sv = air_get(c, in->operands[0]);
       if (!sv)
          return false;
-      if (val_is_pointerish(sv))
-         return air_error(c, "instruction: a store of a pointer into memory, which this "
-                             "frontend has no address to write");
       if (p->kind == AIR_VAL_PTR_SELECT)
          return air_error(c, "instruction: a store through a chosen pointer, which would "
                              "have to write both of them");
-      nir_def *v = air_get_ssa(c, in->operands[0]);
+      nir_def *v = val_is_pointerish(sv) ? air_ptr_to_int(c, sv)
+                                         : air_get_ssa(c, in->operands[0]);
       if (!v)
          return false;
       if (p->kind != AIR_VAL_PTR)
@@ -3071,7 +3377,10 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    for (unsigned i = 0; i < f->num_args; i++) {
       if (!ptr_offset_arg(argv, i))
          continue;
-      fn->params[idx++] = (nir_parameter){ .num_components = 1, .bit_size = 32 };
+      fn->params[idx++] = (nir_parameter){
+         .num_components = 1,
+         .bit_size = argv[i]->ptr.offset->bit_size,
+      };
    }
    for (unsigned i = 0; i < f->num_args; i++) {
       if (!agg_arg(argv, i) || is_param[i])
@@ -3448,8 +3757,15 @@ translate_body(struct air_ctx *c)
       const struct air_block *blk = &f->blocks[bi];
       for (unsigned i = 0; i < blk->num_insts; i++) {
          const struct air_inst *in = blk->insts[i];
-         if (in->op != AIR_OP_PHI || in->base.type->kind == AIR_TYPE_POINTER)
+         if (in->op != AIR_OP_PHI)
             continue;
+         if (in->base.type->kind == AIR_TYPE_POINTER) {
+            unsigned as = in->base.type->addrspace;
+            if (phi_is_address(in))
+               _mesa_hash_table_insert(c->phi_regs, (void *)((uintptr_t)in | 2),
+                                       nir_decl_reg(&entry, 1, as == 3 || as == 0 ? 32 : 64, 0));
+            continue;
+         }
 
          if (in->base.type->kind == AIR_TYPE_STRUCT || in->base.type->kind == AIR_TYPE_ARRAY) {
             const struct air_type *leaf[256];
@@ -3505,6 +3821,14 @@ translate_body(struct air_ctx *c)
          if (in->op != AIR_OP_PHI)
             continue;
          if (in->base.type->kind == AIR_TYPE_POINTER) {
+            struct hash_entry *ep =
+               _mesa_hash_table_search(c->phi_regs, (void *)((uintptr_t)in | 2));
+            if (ep) {
+               air_set(c, &in->base,
+                       air_val_ptr(c, air_int_to_ptr(c, nir_load_reg(&c->b, ep->data),
+                                                     in->base.type)));
+               continue;
+            }
             if (!resolve_pointer_phi(c, in, reachable, fold, bi))
                return false;
             continue;
@@ -3613,8 +3937,9 @@ translate_body(struct air_ctx *c)
          if (in->op != AIR_OP_PHI)
             continue;
          struct hash_entry *rea = _mesa_hash_table_search(c->phi_regs, (void *)((uintptr_t)in | 1));
-         struct hash_entry *re = rea ? NULL : _mesa_hash_table_search(c->phi_regs, in);
-         if (!re && !rea)
+         struct hash_entry *rep = _mesa_hash_table_search(c->phi_regs, (void *)((uintptr_t)in | 2));
+         struct hash_entry *re = rea || rep ? NULL : _mesa_hash_table_search(c->phi_regs, in);
+         if (!re && !rea && !rep)
             continue;
          for (unsigned k = 0; k < in->num_operands; k++) {
             struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
@@ -3623,6 +3948,15 @@ translate_body(struct air_ctx *c)
             if (fold[in->targets[k]->index] >= 0 && (unsigned)fold[in->targets[k]->index] != bi)
                continue;
             c->b.cursor = *(nir_cursor *)ce->data;
+            if (rep) {
+               struct air_val *av = air_get(c, in->operands[k]);
+               nir_def *x = av ? ptr_phi_value(c, av, in->base.type->addrspace) : NULL;
+               if (!x)
+                  return false;
+               nir_store_reg(&c->b, x, rep->data);
+               *(nir_cursor *)ce->data = c->b.cursor;
+               continue;
+            }
             if (rea) {
                struct air_val *av = air_get(c, in->operands[k]);
                if (!av)
@@ -4076,8 +4410,6 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       const struct air_resource *r = &c.info->resources[i];
       switch (r->kind) {
       case AIR_RESOURCE_CONSTANT_BUFFER:
-         c.nir->info.num_ubos = MAX2(c.nir->info.num_ubos, r->index + 1);
-         break;
       case AIR_RESOURCE_DEVICE_BUFFER:
          c.nir->info.num_ssbos = MAX2(c.nir->info.num_ssbos, r->index + 1);
          break;
@@ -4095,6 +4427,9 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    }
 
    c.nir->scratch_size = c.scratch_size;
+   c.shared_size = ALIGN_POT(c.shared_size, 16);
+   if (c.threadgroup_base)
+      c.threadgroup_base->value[0].u32 = c.shared_size;
    c.nir->info.shared_size = c.shared_size;
    c.info->threadgroup_bytes = c.shared_size;
    c.nir->info.io_lowered = false;

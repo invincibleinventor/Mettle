@@ -69,6 +69,26 @@ air_fmod(nir_builder *b, nir_def *x, nir_def *y)
    return nir_bcsel(b, nir_feq_imm(b, r, 0.0), sx, r);
 }
 
+static nir_op
+simd_reduction(const char *op, bool is_float, bool is_signed)
+{
+   if (!strcmp(op, "sum"))
+      return is_float ? nir_op_fadd : nir_op_iadd;
+   if (!strcmp(op, "product"))
+      return is_float ? nir_op_fmul : nir_op_imul;
+   if (!strcmp(op, "max"))
+      return is_float ? nir_op_fmax : is_signed ? nir_op_imax : nir_op_umax;
+   if (!strcmp(op, "min"))
+      return is_float ? nir_op_fmin : is_signed ? nir_op_imin : nir_op_umin;
+   if (!strcmp(op, "and"))
+      return nir_op_iand;
+   if (!strcmp(op, "or"))
+      return nir_op_ior;
+   if (!strcmp(op, "xor"))
+      return nir_op_ixor;
+   return nir_num_opcodes;
+}
+
 static bool
 math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, bool *handled)
 {
@@ -280,9 +300,21 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_ball(&c->b, a[0]);
    } else if (!strcmp(op, "any")) {
       r = nir_bany(&c->b, a[0]);
-   } else if (!strcmp(op, "simd_sum")) {
+   } else if ((!strncmp(op, "simd_", 5) || !strncmp(op, "quad_", 5)) &&
+              simd_reduction(op + 5, is_float, is_signed) != nir_num_opcodes) {
       r = nir_reduce(&c->b, a[0],
-                     .reduction_op = is_float ? nir_op_fadd : nir_op_iadd);
+                     .reduction_op = simd_reduction(op + 5, is_float, is_signed),
+                     .cluster_size = op[0] == 'q' ? 4 : 0);
+   } else if (!strncmp(op, "simd_prefix_inclusive_", 22) &&
+              simd_reduction(op + 22, is_float, is_signed) != nir_num_opcodes) {
+      r = nir_inclusive_scan(&c->b, a[0],
+                             .reduction_op = simd_reduction(op + 22, is_float, is_signed));
+   } else if (!strncmp(op, "simd_prefix_exclusive_", 22) &&
+              simd_reduction(op + 22, is_float, is_signed) != nir_num_opcodes) {
+      r = nir_exclusive_scan(&c->b, a[0],
+                             .reduction_op = simd_reduction(op + 22, is_float, is_signed));
+   } else if (!strcmp(op, "is_uniform")) {
+      r = is_float ? nir_vote_feq(&c->b, 1, a[0]) : nir_vote_ieq(&c->b, 1, a[0]);
    } else if (!strcmp(op, "normalize_function_constant_predicate")) {
       r = nir_b2iN(&c->b, nir_ine_imm(&c->b, a[0], 0),
                    air_nir_bit_size(c, in->base.type));
@@ -370,7 +402,9 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
       return air_error(c, "intrinsic: air.atomic.%s on %s memory", where,
                        p.class == AIR_PTR_SHARED ? "threadgroup" : "device");
 
-   nir_def *off = p.offset ? p.offset : nir_imm_int(&c->b, 0);
+   nir_def *off = p.offset ? p.offset
+                           : p.class == AIR_PTR_GLOBAL ? nir_imm_int64(&c->b, 0)
+                                                       : nir_imm_int(&c->b, 0);
 
    if (!strcmp(op, "cmpxchg"))
       return air_error(c, "intrinsic: air.atomic.%s.cmpxchg -- compare-exchange, whose "
@@ -419,6 +453,8 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
    } else if (p.class == AIR_PTR_SSBO) {
       r = nir_ssbo_atomic(&c->b, v->bit_size, nir_imm_int(&c->b, p.binding), off, v,
                           .atomic_op = aop);
+   } else if (p.class == AIR_PTR_GLOBAL) {
+      r = nir_global_atomic(&c->b, v->bit_size, off, v, .atomic_op = aop);
    } else {
       return air_error(c, "intrinsic: an atomic on a pointer that is not a buffer");
    }
@@ -428,7 +464,7 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
 }
 
 static bool
-barrier_op(struct air_ctx *c, const struct air_inst *in)
+barrier_op(struct air_ctx *c, const struct air_inst *in, mesa_scope scope)
 {
    uint64_t flags = 2;
    if (in->num_operands > 1)
@@ -444,8 +480,8 @@ barrier_op(struct air_ctx *c, const struct air_inst *in)
    if (!modes)
       modes = nir_var_mem_shared;
 
-   nir_barrier(&c->b, .execution_scope = SCOPE_WORKGROUP,
-               .memory_scope = SCOPE_WORKGROUP, .memory_semantics = NIR_MEMORY_ACQ_REL,
+   nir_barrier(&c->b, .execution_scope = scope,
+               .memory_scope = scope, .memory_semantics = NIR_MEMORY_ACQ_REL,
                .memory_modes = modes);
    return true;
 }
@@ -458,6 +494,62 @@ discard_op(struct air_ctx *c, const struct air_inst *in)
                        mesa_shader_stage_name(c->nir->info.stage));
    nir_demote(&c->b);
    c->nir->info.fs.uses_discard = true;
+   return true;
+}
+
+static enum air_type_kind
+matrix_element(const struct air_value *v)
+{
+   const struct air_type *t = v->type;
+   while (t && t->kind == AIR_TYPE_VECTOR)
+      t = t->elem;
+   return t ? t->kind : AIR_TYPE_FLOAT;
+}
+
+static nir_def *
+matrix_to_f32(struct air_ctx *c, nir_def *v, enum air_type_kind kind)
+{
+   if (kind == AIR_TYPE_BFLOAT)
+      return air_bfloat_to_f32(c, v);
+   return v->bit_size == 32 ? v : nir_f2f32(&c->b, v);
+}
+
+static bool
+simdgroup_matrix_op(struct air_ctx *c, const struct air_inst *in)
+{
+   nir_def *a = air_get_ssa(c, in->operands[1]);
+   nir_def *b = air_get_ssa(c, in->operands[2]);
+   nir_def *acc = air_get_ssa(c, in->operands[3]);
+   if (!a || !b || !acc)
+      return false;
+   if (a->num_components != 2 || b->num_components != 2 || acc->num_components != 2)
+      return air_error(c, "intrinsic: a simdgroup matrix that is not 8x8");
+
+   nir_builder *nb = &c->b;
+   enum air_type_kind ka = matrix_element(in->operands[1]);
+   enum air_type_kind kb = matrix_element(in->operands[2]);
+   enum air_type_kind kc = matrix_element(in->operands[3]);
+
+   bool half_inputs = ka == AIR_TYPE_HALF && kb == AIR_TYPE_HALF;
+   if (!half_inputs) {
+      a = matrix_to_f32(c, a, ka);
+      b = matrix_to_f32(c, b, kb);
+   }
+   nir_alu_type type = half_inputs ? nir_type_float16 : nir_type_float32;
+
+   if (half_inputs && kc == AIR_TYPE_HALF) {
+      nir_def *r = nir_cmat_muladd_agx(nb, a, b, acc, .src_type = type, .src_type2 = type);
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
+
+   nir_def *r = nir_cmat_muladd_agx(nb, a, b, matrix_to_f32(c, acc, kc), .src_type = type,
+                                    .src_type2 = type);
+   if (kc == AIR_TYPE_BFLOAT)
+      r = air_f32_to_bfloat(c, r);
+   else if (acc->bit_size != 32)
+      r = nir_f2fN(nb, r, acc->bit_size);
+   air_set(c, &in->base, air_val_ssa(c, r));
    return true;
 }
 
@@ -483,26 +575,53 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
       return true;
    }
 
-   if (!strcmp(op, "simd_ballot"))
-      return air_error(c, "intrinsic: air.%s -- a 64-bit mask with one bit per lane "
-                          "of the SIMD group, and ir3 runs this hardware's groups at "
-                          "64 or 128 lanes (threadsize_base 64, doubled per variant), "
-                          "so the mask this would produce cannot be known to hold "
-                          "every lane; a truncated one makes popcount answer a "
-                          "smaller number rather than an obviously wrong one",
-                       n->part[0]);
-
    nir_def *a0 = in->num_operands > 1 ? air_get_ssa(c, in->operands[1]) : NULL;
    if (in->num_operands > 1 && !a0)
       return false;
 
+   if (!strcmp(op, "simd_ballot") || !strcmp(op, "quad_ballot")) {
+      unsigned bits = air_nir_bit_size(c, in->base.type);
+      nir_def *mask = nir_ballot(&c->b, 1, 32, a0);
+      if (op[0] == 'q')
+         mask = nir_iand_imm(&c->b,
+                             nir_ushr(&c->b, mask,
+                                      nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), ~3u)),
+                             0xf);
+      air_set(c, &in->base, air_val_ssa(c, nir_u2uN(&c->b, mask, bits)));
+      return true;
+   }
+
+   if (!strcmp(op, "simd_shuffle_up") || !strcmp(op, "simd_shuffle_down") ||
+       !strcmp(op, "simd_shuffle_xor") || !strcmp(op, "simd_broadcast")) {
+      nir_def *arg = air_get_ssa(c, in->operands[2]);
+      if (!arg)
+         return false;
+      arg = nir_u2u32(&c->b, arg);
+      nir_def *r;
+      if (!strcmp(op, "simd_shuffle_up"))
+         r = nir_shuffle_up(&c->b, a0, arg);
+      else if (!strcmp(op, "simd_shuffle_down"))
+         r = nir_shuffle_down(&c->b, a0, arg);
+      else if (!strcmp(op, "simd_shuffle_xor"))
+         r = nir_shuffle_xor(&c->b, a0, arg);
+      else
+         r = nir_shuffle(&c->b, a0, arg);
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
+
+   if (!strcmp(op, "quad_shuffle") || !strcmp(op, "quad_broadcast")) {
+      nir_def *lane = air_get_ssa(c, in->operands[2]);
+      if (!lane)
+         return false;
+      nir_def *base = nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), ~3u);
+      nir_def *src = nir_iadd(&c->b, base, nir_iand_imm(&c->b, nir_u2u32(&c->b, lane), 3));
+      air_set(c, &in->base, air_val_ssa(c, nir_shuffle(&c->b, a0, src)));
+      return true;
+   }
+
    if (!strcmp(op, "simd_all") || !strcmp(op, "simd_any")) {
       bool all = !strcmp(op, "simd_all");
-      air_note(c, "air.%s is taken over the SIMD group this implementation has, "
-                  "which is not Metal's 32 lanes: ir3 runs 64 or 128 of them on this "
-                  "hardware. air.get_simd_width answers with the same number, so a "
-                  "shader that reads it is right and one with 32 built into it is not",
-               n->part[0]);
       air_set(c, &in->base,
               air_val_ssa(c, all ? nir_vote_all(&c->b, 1, a0)
                                  : nir_vote_any(&c->b, 1, a0)));
@@ -510,11 +629,39 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
    }
 
    if (!strcmp(op, "simd_broadcast_first")) {
-      air_note(c, "air.%s reads the first active lane of the SIMD group this "
-                  "implementation has, which is not Metal's 32 lanes; the value is "
-                  "the same one Metal would give wherever it is uniform across the "
-                  "group, and another lane's where it is not", n->part[0]);
       air_set(c, &in->base, air_val_ssa(c, nir_read_first_invocation(&c->b, a0)));
+      return true;
+   }
+
+   if (!strcmp(op, "simd_shuffle_and_fill_up") ||
+       !strcmp(op, "simd_shuffle_and_fill_down")) {
+      nir_def *fill = air_get_ssa(c, in->operands[2]);
+      nir_def *delta = air_get_ssa(c, in->operands[3]);
+      nir_def *width = in->num_operands > 4 ? air_get_ssa(c, in->operands[4])
+                                            : nir_imm_int(&c->b, 32);
+      if (!fill || !delta || !width)
+         return false;
+      delta = nir_u2u32(&c->b, delta);
+      width = nir_u2u32(&c->b, width);
+
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      nir_def *local = nir_umod(&c->b, lane, width);
+      nir_def *base = nir_isub(&c->b, lane, local);
+      nir_def *from_data, *from_fill, *use_data;
+      if (!strcmp(op, "simd_shuffle_and_fill_up")) {
+         use_data = nir_uge(&c->b, local, delta);
+         from_data = nir_isub(&c->b, lane, delta);
+         from_fill = nir_iadd(&c->b, base,
+                              nir_iadd(&c->b, nir_isub(&c->b, width, delta), local));
+      } else {
+         nir_def *ahead = nir_iadd(&c->b, local, delta);
+         use_data = nir_ult(&c->b, ahead, width);
+         from_data = nir_iadd(&c->b, lane, delta);
+         from_fill = nir_iadd(&c->b, base, nir_isub(&c->b, ahead, width));
+      }
+      nir_def *x = nir_shuffle(&c->b, a0, nir_umod_imm(&c->b, from_data, 32));
+      nir_def *y = nir_shuffle(&c->b, fill, nir_umod_imm(&c->b, from_fill, 32));
+      air_set(c, &in->base, air_val_ssa(c, nir_bcsel(&c->b, use_data, x, y)));
       return true;
    }
 
@@ -522,8 +669,6 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
       nir_def *lane = air_get_ssa(c, in->operands[2]);
       if (!lane)
          return false;
-      air_note(c, "air.%s takes its lane number in the SIMD group this "
-                  "implementation has, which is not Metal's 32 lanes", n->part[0]);
       air_set(c, &in->base,
               air_val_ssa(c, nir_shuffle(&c->b, a0, nir_u2u32(&c->b, lane))));
       return true;
@@ -567,8 +712,15 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
 static bool
 llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
 {
-   if (!strncmp(name, "llvm.lifetime.", 14))
+   if (!strncmp(name, "llvm.lifetime.", 14) || !strcmp(name, "llvm.assume"))
       return true;
+   if (!strncmp(name, "llvm.expect.", 12)) {
+      nir_def *v = air_get_ssa(c, in->operands[1]);
+      if (!v)
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, v));
+      return true;
+   }
    if (!strncmp(name, "llvm.memcpy.", 12)) {
       struct air_val *dst = air_get(c, in->operands[1]);
       struct air_val *src = air_get(c, in->operands[2]);
@@ -628,6 +780,67 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       if (!a)
          return false;
       air_set(c, &in->base, air_val_ssa(c, nir_fabs(&c->b, a)));
+      return true;
+   }
+   if (!strncmp(name, "llvm.fshl.", 10) || !strncmp(name, "llvm.fshr.", 10)) {
+      nir_def *hi = air_get_ssa(c, in->operands[1]);
+      nir_def *lo = air_get_ssa(c, in->operands[2]);
+      nir_def *s = air_get_ssa(c, in->operands[3]);
+      if (!hi || !lo || !s)
+         return false;
+      unsigned bits = hi->bit_size;
+      nir_def *amount = nir_iand_imm(&c->b, s, bits - 1);
+      nir_def *rest = nir_isub(&c->b, nir_imm_intN_t(&c->b, bits, bits), amount);
+      nir_def *r;
+      if (name[8] == 'l')
+         r = nir_ior(&c->b, nir_ishl(&c->b, hi, nir_u2u32(&c->b, amount)),
+                     nir_ushr(&c->b, lo, nir_u2u32(&c->b, rest)));
+      else
+         r = nir_ior(&c->b, nir_ushr(&c->b, lo, nir_u2u32(&c->b, amount)),
+                     nir_ishl(&c->b, hi, nir_u2u32(&c->b, rest)));
+      nir_def *zero = nir_ieq_imm(&c->b, amount, 0);
+      r = nir_bcsel(&c->b, zero, name[8] == 'l' ? hi : lo, r);
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
+   static const struct {
+      const char *prefix;
+      nir_op op;
+      unsigned srcs;
+   } llvm_alu[] = {
+      { "llvm.smin.", nir_op_imin, 2 },
+      { "llvm.smax.", nir_op_imax, 2 },
+      { "llvm.umin.", nir_op_umin, 2 },
+      { "llvm.umax.", nir_op_umax, 2 },
+      { "llvm.minnum.", nir_op_fmin, 2 },
+      { "llvm.maxnum.", nir_op_fmax, 2 },
+      { "llvm.minimum.", nir_op_fmin, 2 },
+      { "llvm.maximum.", nir_op_fmax, 2 },
+      { "llvm.fma.", nir_op_ffma, 3 },
+      { "llvm.sqrt.", nir_op_fsqrt, 1 },
+      { "llvm.floor.", nir_op_ffloor, 1 },
+      { "llvm.ceil.", nir_op_fceil, 1 },
+      { "llvm.trunc.", nir_op_ftrunc, 1 },
+      { "llvm.rint.", nir_op_fround_even, 1 },
+      { "llvm.roundeven.", nir_op_fround_even, 1 },
+      { "llvm.exp2.", nir_op_fexp2, 1 },
+      { "llvm.log2.", nir_op_flog2, 1 },
+      { "llvm.abs.", nir_op_iabs, 1 },
+      { "llvm.bitreverse.", nir_op_bitfield_reverse, 1 },
+      { "llvm.ctpop.", nir_op_bit_count, 1 },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(llvm_alu); i++) {
+      if (strncmp(name, llvm_alu[i].prefix, strlen(llvm_alu[i].prefix)))
+         continue;
+      nir_def *src[3] = { 0 };
+      for (unsigned k = 0; k < llvm_alu[i].srcs; k++)
+         if (!(src[k] = air_get_ssa(c, in->operands[1 + k])))
+            return false;
+      nir_def *r = nir_build_alu(&c->b, llvm_alu[i].op, src[0], src[1], src[2], NULL);
+      unsigned bits = air_nir_bit_size(c, in->base.type);
+      if (r->bit_size != bits)
+         r = nir_u2uN(&c->b, r, bits);
+      air_set(c, &in->base, air_val_ssa(c, r));
       return true;
    }
    if (!strcmp(name, "llvm.trap"))
@@ -1276,7 +1489,9 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
    if (!strcmp(n.part[0], "is_function_constant_defined"))
       return fc_defined_op(c, in);
    if (n.num >= 2 && !strcmp(n.part[0], "wg") && !strcmp(n.part[1], "barrier"))
-      return barrier_op(c, in);
+      return barrier_op(c, in, SCOPE_WORKGROUP);
+   if (n.num >= 2 && !strcmp(n.part[0], "simdgroup") && !strcmp(n.part[1], "barrier"))
+      return barrier_op(c, in, SCOPE_SUBGROUP);
    if (!strcmp(n.part[0], "atomic"))
       return atomic_op(c, in, &n);
    if (!strcmp(n.part[0], "discard_fragment"))
@@ -1298,6 +1513,9 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       air_set(c, &in->base, air_val_ssa(c, nir_fsin(&c->b, x)));
       return true;
    }
+
+   if (!strcmp(n.part[0], "simdgroup_matrix_8x8_multiply_accumulate"))
+      return simdgroup_matrix_op(c, in);
 
    bool handled = false;
 

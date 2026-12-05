@@ -40,6 +40,7 @@ enum {
    MODULE_CODE_GLOBALVAR = 7,
    MODULE_CODE_FUNCTION = 8,
    MODULE_CODE_GCNAME = 11,
+   MODULE_CODE_COMDAT = 12,
    MODULE_CODE_VSTOFFSET = 13,
    MODULE_CODE_SOURCE_FILENAME = 16,
    MODULE_CODE_HASH = 17,
@@ -1706,6 +1707,7 @@ read_module_block(struct reader *r)
       case MODULE_CODE_VSTOFFSET:
       case MODULE_CODE_HASH:
       case MODULE_CODE_GCNAME:
+      case MODULE_CODE_COMDAT:
       case MODULE_CODE_GUIDLIST:
          break;
       default:

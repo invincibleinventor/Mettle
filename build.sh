@@ -44,7 +44,7 @@ if [ ! -d "$out" ]; then
       -Dprecomp-compiler=enabled
 fi
 
-ninja -C "$out" src/gallium/frontends/mettle/mettle-vecadd src/compiler/air/air2nir
+ninja -C "$out" src/gallium/frontends/mettle/mettle-vecadd src/gallium/frontends/mettle/mettle-compile src/gallium/frontends/mettle/mettle-mlx-kernels src/gallium/frontends/mettle/mettle-msl src/compiler/air/air2nir src/gallium/frontends/mettle/libmettle.so
 
 llvm-as "$root/tests/vecadd.ll" -o "$out/vecadd.bc"
 python3 "$root/tools/metallib.py" -o "$out/vecadd.metallib" "vecadd=$out/vecadd.bc"

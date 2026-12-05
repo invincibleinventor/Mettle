@@ -45,6 +45,19 @@ layout_lookup(const struct air_module *m, char kind, unsigned bits, bool *found)
       }
       s += len + (end != NULL);
    }
+
+   static const struct layout_entry defaults[] = {
+      {'i', 1, 8},   {'i', 8, 8},   {'i', 16, 16}, {'i', 32, 32},  {'i', 64, 32},
+      {'f', 16, 16}, {'f', 32, 32}, {'f', 64, 64}, {'f', 128, 128},
+      {'v', 64, 64}, {'v', 128, 128},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(defaults); i++) {
+      if (defaults[i].kind == kind && defaults[i].bits == bits) {
+         *found = true;
+         return defaults[i].abi_bits;
+      }
+   }
+
    if (kind == 'i') {
       if (best_bigger_bits != ~0u)
          return best_bigger;

@@ -1,0 +1,961 @@
+/*
+ * Copyright © 2026 invincibleinventor
+ * SPDX-License-Identifier: MIT
+ */
+
+#pragma once
+
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#pragma OPENCL EXTENSION __cl_clang_function_pointers : enable
+
+#define __METAL__ 1
+#ifndef __METAL_VERSION__
+#define __METAL_VERSION__ 320
+#endif
+#define __HAVE_BFLOAT__ 1
+
+#define device __global
+#define constant __constant
+#define threadgroup __local
+#define thread
+
+#define METAL_FUNC inline __attribute__((__always_inline__))
+#define METAL_INTERNAL inline __attribute__((__always_inline__))
+
+typedef unsigned char uchar;
+typedef unsigned short ushort;
+typedef unsigned int uint;
+typedef unsigned long ulong;
+typedef __SIZE_TYPE__ size_t;
+typedef __PTRDIFF_TYPE__ ptrdiff_t;
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
+typedef short int16_t;
+typedef unsigned short uint16_t;
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef long int64_t;
+typedef unsigned long uint64_t;
+typedef long intptr_t;
+typedef unsigned long uintptr_t;
+typedef __bf16 bfloat;
+
+#define METTLE_VECTORS(T, name)                                     \
+   typedef T name##2 __attribute__((ext_vector_type(2)));           \
+   typedef T name##3 __attribute__((ext_vector_type(3)));           \
+   typedef T name##4 __attribute__((ext_vector_type(4)));
+
+METTLE_VECTORS(char, char)
+METTLE_VECTORS(uchar, uchar)
+METTLE_VECTORS(short, short)
+METTLE_VECTORS(ushort, ushort)
+METTLE_VECTORS(int, int)
+METTLE_VECTORS(uint, uint)
+METTLE_VECTORS(long, long)
+METTLE_VECTORS(ulong, ulong)
+METTLE_VECTORS(half, half)
+METTLE_VECTORS(float, float)
+METTLE_VECTORS(bfloat, bfloat)
+
+typedef float2 packed_float2;
+typedef half2 packed_half2;
+
+namespace metal {
+
+template <typename T, int N>
+using vec = T __attribute__((ext_vector_type(N)));
+
+template <typename T, T v>
+struct integral_constant {
+   static constexpr T value = v;
+   typedef T value_type;
+   constexpr operator T() const { return v; }
+};
+
+typedef integral_constant<bool, true> true_type;
+typedef integral_constant<bool, false> false_type;
+
+template <bool B, typename T = void> struct enable_if {};
+template <typename T> struct enable_if<true, T> { typedef T type; };
+template <bool B, typename T = void> using enable_if_t = typename enable_if<B, T>::type;
+
+template <bool B, typename T, typename F> struct conditional { typedef T type; };
+template <typename T, typename F> struct conditional<false, T, F> { typedef F type; };
+template <bool B, typename T, typename F> using conditional_t = typename conditional<B, T, F>::type;
+
+template <typename A, typename B> struct is_same : false_type {};
+template <typename A> struct is_same<A, A> : true_type {};
+template <typename A, typename B> constexpr bool is_same_v = is_same<A, B>::value;
+
+template <typename T> struct remove_const { typedef T type; };
+template <typename T> struct remove_const<const T> { typedef T type; };
+template <typename T> struct remove_volatile { typedef T type; };
+template <typename T> struct remove_volatile<volatile T> { typedef T type; };
+template <typename T> struct remove_cv { typedef typename remove_volatile<typename remove_const<T>::type>::type type; };
+template <typename T> using remove_cv_t = typename remove_cv<T>::type;
+template <typename T> using remove_const_t = typename remove_const<T>::type;
+
+template <typename T> struct remove_reference { typedef T type; };
+template <typename T> struct remove_reference<T &> { typedef T type; };
+template <typename T> struct remove_reference<T &&> { typedef T type; };
+template <typename T> using remove_reference_t = typename remove_reference<T>::type;
+
+template <typename T> struct remove_address_space { typedef T type; };
+template <typename T> struct remove_address_space<__global T> { typedef T type; };
+template <typename T> struct remove_address_space<__constant T> { typedef T type; };
+template <typename T> struct remove_address_space<__local T> { typedef T type; };
+template <typename T> struct remove_address_space<__private T> { typedef T type; };
+template <typename T> struct remove_address_space<__generic T> { typedef T type; };
+
+template <typename T> struct decay {
+   typedef typename remove_cv<typename remove_address_space<typename remove_reference<T>::type>::type>::type type;
+};
+template <typename T> using decay_t = typename decay<T>::type;
+
+template <typename T> struct is_pointer_helper : false_type {};
+template <typename T> struct is_pointer_helper<T *> : true_type {};
+template <typename T> struct is_pointer : is_pointer_helper<remove_cv_t<T>> {};
+template <typename T> constexpr bool is_pointer_v = is_pointer<T>::value;
+
+template <typename T> struct is_floating_point_helper : false_type {};
+template <> struct is_floating_point_helper<float> : true_type {};
+template <> struct is_floating_point_helper<half> : true_type {};
+template <> struct is_floating_point_helper<bfloat> : true_type {};
+template <> struct is_floating_point_helper<double> : true_type {};
+template <typename T> struct is_floating_point : is_floating_point_helper<remove_cv_t<T>> {};
+template <typename T> constexpr bool is_floating_point_v = is_floating_point<T>::value;
+
+template <typename T> struct is_integral_helper : false_type {};
+template <> struct is_integral_helper<bool> : true_type {};
+template <> struct is_integral_helper<char> : true_type {};
+template <> struct is_integral_helper<signed char> : true_type {};
+template <> struct is_integral_helper<uchar> : true_type {};
+template <> struct is_integral_helper<short> : true_type {};
+template <> struct is_integral_helper<ushort> : true_type {};
+template <> struct is_integral_helper<int> : true_type {};
+template <> struct is_integral_helper<uint> : true_type {};
+template <> struct is_integral_helper<long> : true_type {};
+template <> struct is_integral_helper<ulong> : true_type {};
+template <typename T> struct is_integral : is_integral_helper<remove_cv_t<T>> {};
+template <typename T> constexpr bool is_integral_v = is_integral<T>::value;
+
+template <typename T> struct is_arithmetic
+   : integral_constant<bool, is_integral<T>::value || is_floating_point<T>::value> {};
+template <typename T> constexpr bool is_arithmetic_v = is_arithmetic<T>::value;
+template <typename T> struct is_scalar : is_arithmetic<T> {};
+template <typename T> constexpr bool is_scalar_v = is_scalar<T>::value;
+
+template <typename T> struct is_signed
+   : integral_constant<bool, is_arithmetic<T>::value && (T(-1) < T(0))> {};
+template <typename T> constexpr bool is_signed_v = is_signed<T>::value;
+template <typename T> struct is_unsigned
+   : integral_constant<bool, is_arithmetic<T>::value && !(T(-1) < T(0))> {};
+template <typename T> constexpr bool is_unsigned_v = is_unsigned<T>::value;
+
+template <typename T> struct make_unsigned { typedef T type; };
+template <> struct make_unsigned<char> { typedef uchar type; };
+template <> struct make_unsigned<signed char> { typedef uchar type; };
+template <> struct make_unsigned<short> { typedef ushort type; };
+template <> struct make_unsigned<int> { typedef uint type; };
+template <> struct make_unsigned<long> { typedef ulong type; };
+template <typename T> using make_unsigned_t = typename make_unsigned<T>::type;
+
+template <typename T> struct make_signed { typedef T type; };
+template <> struct make_signed<uchar> { typedef char type; };
+template <> struct make_signed<ushort> { typedef short type; };
+template <> struct make_signed<uint> { typedef int type; };
+template <> struct make_signed<ulong> { typedef long type; };
+template <typename T> using make_signed_t = typename make_signed<T>::type;
+
+template <typename T> struct is_vector : false_type {};
+template <typename T, int N> struct is_vector<vec<T, N>> : true_type {};
+template <typename T> constexpr bool is_vector_v = is_vector<remove_cv_t<T>>::value;
+
+template <typename T> struct vec_traits {
+   typedef T element;
+   static constexpr int size = 1;
+};
+template <typename T, int N> struct vec_traits<vec<T, N>> {
+   typedef T element;
+   static constexpr int size = N;
+};
+
+template <typename T> T &&declval();
+
+template <typename From, typename To> struct is_convertible
+   : integral_constant<bool, __is_convertible(From, To)> {};
+template <typename From, typename To> constexpr bool is_convertible_v = is_convertible<From, To>::value;
+
+template <typename V, typename A>
+METAL_FUNC void __mettle_vec_put(thread V &r, thread int &at, A a)
+{
+   typedef typename vec_traits<V>::element E;
+   if constexpr (is_vector_v<A>) {
+      for (int k = 0; k < vec_traits<A>::size; k++)
+         r[at++] = static_cast<E>(a[k]);
+   } else {
+      r[at++] = static_cast<E>(a);
+   }
+}
+
+template <typename V, typename A>
+METAL_FUNC V __mettle_vec_from(A a)
+{
+   typedef typename vec_traits<V>::element E;
+   if constexpr (is_vector_v<A>)
+      return __builtin_convertvector(a, V);
+   else
+      return (V)(static_cast<E>(a));
+}
+
+template <typename V, typename... A>
+METAL_FUNC V __mettle_vec(A... a)
+{
+   typedef typename vec_traits<V>::element E;
+   if constexpr (sizeof...(A) == 0) {
+      return (V)(E(0));
+   } else if constexpr (sizeof...(A) == 1) {
+      return __mettle_vec_from<V>(a...);
+   } else {
+      V r = (V)(E(0));
+      int at = 0;
+      (__mettle_vec_put<V>(r, at, a), ...);
+      return r;
+   }
+}
+
+template <typename T, typename U>
+METAL_FUNC T as_type(U x)
+{
+   return __builtin_bit_cast(T, x);
+}
+
+template <typename T, size_t N>
+struct array {
+   T _elems[N ? N : 1];
+
+   METAL_FUNC T &operator[](size_t i) { return _elems[i]; }
+   METAL_FUNC const T &operator[](size_t i) const { return _elems[i]; }
+   METAL_FUNC const __constant T &operator[](size_t i) const __constant { return _elems[i]; }
+   METAL_FUNC __global T &operator[](size_t i) __global { return _elems[i]; }
+   METAL_FUNC const __global T &operator[](size_t i) const __global { return _elems[i]; }
+   static constexpr size_t size() { return N; }
+};
+
+template <typename T> struct numeric_limits {
+   static constexpr bool is_specialized = false;
+};
+
+#define METTLE_INT_LIMITS(T, lo, hi, sgn, bits)                               \
+   template <> struct numeric_limits<T> {                                     \
+      static constexpr bool is_specialized = true;                            \
+      static constexpr bool is_signed = sgn;                                  \
+      static constexpr bool is_integer = true;                                \
+      static constexpr bool has_infinity = false;                             \
+      static constexpr int digits = bits - (sgn ? 1 : 0);                     \
+      static constexpr T min() { return lo; }                                 \
+      static constexpr T lowest() { return lo; }                              \
+      static constexpr T max() { return hi; }                                 \
+   };
+
+METTLE_INT_LIMITS(bool, false, true, false, 1)
+METTLE_INT_LIMITS(char, (char)-128, (char)127, true, 8)
+METTLE_INT_LIMITS(signed char, (signed char)-128, (signed char)127, true, 8)
+METTLE_INT_LIMITS(uchar, (uchar)0, (uchar)255, false, 8)
+METTLE_INT_LIMITS(short, (short)-32768, (short)32767, true, 16)
+METTLE_INT_LIMITS(ushort, (ushort)0, (ushort)65535, false, 16)
+METTLE_INT_LIMITS(int, -2147483647 - 1, 2147483647, true, 32)
+METTLE_INT_LIMITS(uint, 0u, 4294967295u, false, 32)
+METTLE_INT_LIMITS(long, -9223372036854775807l - 1, 9223372036854775807l, true, 64)
+METTLE_INT_LIMITS(ulong, 0ul, 18446744073709551615ul, false, 64)
+
+#define METTLE_FLOAT_LIMITS(T, lo, hi, eps, bits)                             \
+   template <> struct numeric_limits<T> {                                     \
+      static constexpr bool is_specialized = true;                            \
+      static constexpr bool is_signed = true;                                 \
+      static constexpr bool is_integer = false;                               \
+      static constexpr bool has_infinity = true;                              \
+      static constexpr bool has_quiet_NaN = true;                             \
+      static constexpr int digits = bits;                                     \
+      static constexpr T min() { return T(lo); }                              \
+      static constexpr T lowest() { return T(-(hi)); }                        \
+      static constexpr T max() { return T(hi); }                              \
+      static constexpr T epsilon() { return T(eps); }                         \
+      static constexpr T infinity() { return T(__builtin_inff()); }           \
+      static constexpr T quiet_NaN() { return T(__builtin_nanf("")); }        \
+      static constexpr T signaling_NaN() { return T(__builtin_nansf("")); }   \
+      static constexpr T denorm_min() { return T(lo); }                       \
+   };
+
+METTLE_FLOAT_LIMITS(float, 1.17549435082228750797e-38f, 3.40282346638528859812e+38f,
+                    1.1920928955078125e-07f, 24)
+METTLE_FLOAT_LIMITS(half, 6.103515625e-05f, 65504.0f, 9.765625e-04f, 11)
+METTLE_FLOAT_LIMITS(bfloat, 1.17549435082228750797e-38f, 3.38953138925153547590e+38f,
+                    7.8125e-03f, 8)
+
+enum class mem_flags : uint {
+   mem_none = 0,
+   mem_device = 1,
+   mem_threadgroup = 2,
+   mem_texture = 4,
+   mem_threadgroup_imageblock = 8,
+   mem_object_data = 16,
+};
+
+METAL_FUNC constexpr mem_flags operator|(mem_flags a, mem_flags b)
+{
+   return mem_flags(uint(a) | uint(b));
+}
+
+void __air_wg_barrier(uint, uint) __asm__("air.wg.barrier");
+void __air_simdgroup_barrier(uint, uint) __asm__("air.simdgroup.barrier");
+
+METAL_FUNC void threadgroup_barrier(mem_flags flags)
+{
+   __air_wg_barrier(uint(flags), 1);
+}
+
+METAL_FUNC void simdgroup_barrier(mem_flags flags)
+{
+   __air_simdgroup_barrier(uint(flags), 4);
+}
+
+}
+
+struct __metal_fast_math {};
+struct __metal_precise_math {};
+
+#define __METAL_FAST_MATH__ ::__metal_fast_math()
+#define __METAL_PRECISE_MATH__ ::__metal_precise_math()
+#ifdef __FAST_RELAXED_MATH__
+#define __METAL_MAYBE_FAST_MATH__ __METAL_FAST_MATH__
+#else
+#define __METAL_MAYBE_FAST_MATH__ __METAL_PRECISE_MATH__
+#endif
+
+#define METTLE_AIR1(T, S, op, air)                                            \
+   T __air_##op(T) __asm__("air." air "." S);
+#define METTLE_AIR2(T, S, op, air)                                            \
+   T __air_##op(T, T) __asm__("air." air "." S);
+#define METTLE_AIR3(T, S, op, air)                                            \
+   T __air_##op(T, T, T) __asm__("air." air "." S);
+
+#define METTLE_BUILTIN1(T, S, op, fast_air, precise_air)                      \
+   METTLE_AIR1(T, S, fast_##op, fast_air)                                     \
+   METTLE_AIR1(T, S, op, precise_air)                                         \
+   METAL_FUNC T __metal_##op(T x, __metal_fast_math) { return __air_fast_##op(x); } \
+   METAL_FUNC T __metal_##op(T x, __metal_precise_math) { return __air_##op(x); }
+
+#define METTLE_BUILTIN2(T, S, op, fast_air, precise_air)                      \
+   METTLE_AIR2(T, S, fast_##op, fast_air)                                     \
+   METTLE_AIR2(T, S, op, precise_air)                                         \
+   METAL_FUNC T __metal_##op(T x, T y, __metal_fast_math) { return __air_fast_##op(x, y); } \
+   METAL_FUNC T __metal_##op(T x, T y, __metal_precise_math) { return __air_##op(x, y); }
+
+#define METTLE_BUILTIN3(T, S, op, fast_air, precise_air)                      \
+   METTLE_AIR3(T, S, fast_##op, fast_air)                                     \
+   METTLE_AIR3(T, S, op, precise_air)                                         \
+   METAL_FUNC T __metal_##op(T x, T y, T z, __metal_fast_math) { return __air_fast_##op(x, y, z); } \
+   METAL_FUNC T __metal_##op(T x, T y, T z, __metal_precise_math) { return __air_##op(x, y, z); }
+
+#define METTLE_FLOAT_BUILTINS(T, S)                                           \
+   METTLE_BUILTIN1(T, S, acos, "fast_acos", "acos")                           \
+   METTLE_BUILTIN1(T, S, acosh, "acosh", "acosh")                             \
+   METTLE_BUILTIN1(T, S, asin, "fast_asin", "asin")                           \
+   METTLE_BUILTIN1(T, S, asinh, "asinh", "asinh")                             \
+   METTLE_BUILTIN1(T, S, atan, "fast_atan", "atan")                           \
+   METTLE_BUILTIN1(T, S, atanh, "atanh", "atanh")                             \
+   METTLE_BUILTIN1(T, S, ceil, "fast_ceil", "ceil")                           \
+   METTLE_BUILTIN1(T, S, cos, "fast_cos", "cos")                              \
+   METTLE_BUILTIN1(T, S, cosh, "fast_cosh", "cosh")                           \
+   METTLE_BUILTIN1(T, S, cospi, "cospi", "cospi")                             \
+   METTLE_BUILTIN1(T, S, exp, "fast_exp", "exp")                              \
+   METTLE_BUILTIN1(T, S, exp10, "fast_exp10", "exp10")                        \
+   METTLE_BUILTIN1(T, S, exp2, "fast_exp2", "exp2")                           \
+   METTLE_BUILTIN1(T, S, fabs, "fast_fabs", "fabs")                           \
+   METTLE_BUILTIN1(T, S, floor, "fast_floor", "floor")                        \
+   METTLE_BUILTIN1(T, S, fract, "fast_fract", "fract")                        \
+   METTLE_BUILTIN1(T, S, log, "fast_log", "log")                              \
+   METTLE_BUILTIN1(T, S, log10, "fast_log10", "log10")                        \
+   METTLE_BUILTIN1(T, S, log2, "fast_log2", "log2")                           \
+   METTLE_BUILTIN1(T, S, rint, "fast_rint", "rint")                           \
+   METTLE_BUILTIN1(T, S, round, "fast_round", "round")                        \
+   METTLE_BUILTIN1(T, S, rsqrt, "fast_rsqrt", "rsqrt")                        \
+   METTLE_BUILTIN1(T, S, saturate, "fast_saturate", "saturate")               \
+   METTLE_BUILTIN1(T, S, sin, "fast_sin", "sin")                              \
+   METTLE_BUILTIN1(T, S, sinh, "fast_sinh", "sinh")                           \
+   METTLE_BUILTIN1(T, S, sinpi, "sinpi", "sinpi")                             \
+   METTLE_BUILTIN1(T, S, sqrt, "fast_sqrt", "sqrt")                           \
+   METTLE_BUILTIN1(T, S, tan, "fast_tan", "tan")                              \
+   METTLE_BUILTIN1(T, S, tanh, "fast_tanh", "tanh")                           \
+   METTLE_BUILTIN1(T, S, tanpi, "tanpi", "tanpi")                             \
+   METTLE_BUILTIN1(T, S, trunc, "fast_trunc", "trunc")                        \
+   METTLE_BUILTIN2(T, S, atan2, "fast_atan2", "atan2")                        \
+   METTLE_BUILTIN2(T, S, divide, "fast_divide", "divide")                     \
+   METTLE_BUILTIN2(T, S, fmax, "fast_fmax", "fmax")                           \
+   METTLE_BUILTIN2(T, S, fmin, "fast_fmin", "fmin")                           \
+   METTLE_BUILTIN2(T, S, fmod, "fast_fmod", "fmod")                           \
+   METTLE_BUILTIN2(T, S, pow, "fast_pow", "pow")                              \
+   METTLE_BUILTIN2(T, S, powr, "fast_powr", "powr")                           \
+   METTLE_BUILTIN3(T, S, fmax3, "fast_fmax3", "fmax3")                        \
+   METTLE_BUILTIN3(T, S, fmin3, "fast_fmin3", "fmin3")                        \
+   METTLE_BUILTIN3(T, S, fmedian3, "fast_fmedian3", "fmedian3")               \
+   METTLE_BUILTIN3(T, S, clamp, "fast_clamp", "clamp")                        \
+   METTLE_AIR3(T, S, fma, "fma")                                              \
+   METAL_FUNC T __metal_fma(T x, T y, T z) { return __air_fma(x, y, z); }     \
+   T __air_ldexp(T, int) __asm__("air.ldexp." S);                             \
+   METAL_FUNC T __metal_ldexp(T x, int k, __metal_fast_math) { return __air_ldexp(x, k); } \
+   METAL_FUNC T __metal_ldexp(T x, int k, __metal_precise_math) { return __air_ldexp(x, k); } \
+   METTLE_AIR2(T, S, nextafter, "nextafter")                                  \
+   METAL_FUNC T __metal_nextafter(T x, T y) { return __air_nextafter(x, y); } \
+   METAL_FUNC T __metal_frexp(T x, int *e)                          \
+   {                                                                          \
+      int k = 0;                                                              \
+      T m = __builtin_frexp(x, &k);                                           \
+      *e = k;                                                                 \
+      return m;                                                               \
+   }
+
+METTLE_FLOAT_BUILTINS(float, "f32")
+METTLE_FLOAT_BUILTINS(half, "f16")
+
+#define METTLE_SIMD_AIR(T, S)                                                 \
+   T __air_simd_shuffle(T, ushort) __asm__("air.simd_shuffle." S);            \
+   T __air_simd_shuffle_up(T, ushort) __asm__("air.simd_shuffle_up." S);      \
+   T __air_simd_shuffle_down(T, ushort) __asm__("air.simd_shuffle_down." S);  \
+   T __air_simd_shuffle_xor(T, ushort) __asm__("air.simd_shuffle_xor." S);    \
+   T __air_simd_shuffle_rotate_up(T, ushort) __asm__("air.simd_shuffle_rotate_up." S); \
+   T __air_simd_shuffle_rotate_down(T, ushort) __asm__("air.simd_shuffle_rotate_down." S); \
+   T __air_simd_broadcast(T, ushort) __asm__("air.simd_broadcast." S);        \
+   T __air_simd_shuffle_and_fill_up(T, T, ushort, ushort) __asm__("air.simd_shuffle_and_fill_up." S); \
+   T __air_simd_shuffle_and_fill_down(T, T, ushort, ushort) __asm__("air.simd_shuffle_and_fill_down." S); \
+   T __air_simd_sum(T) __asm__("air.simd_sum." S);                            \
+   T __air_simd_product(T) __asm__("air.simd_product." S);                    \
+   T __air_simd_max(T) __asm__("air.simd_max." S);                            \
+   T __air_simd_min(T) __asm__("air.simd_min." S);                            \
+   T __air_simd_prefix_inclusive_sum(T) __asm__("air.simd_prefix_inclusive_sum." S); \
+   T __air_simd_prefix_exclusive_sum(T) __asm__("air.simd_prefix_exclusive_sum." S); \
+   T __air_simd_prefix_inclusive_product(T) __asm__("air.simd_prefix_inclusive_product." S); \
+   T __air_simd_prefix_exclusive_product(T) __asm__("air.simd_prefix_exclusive_product." S); \
+   T __air_simd_broadcast_first(T) __asm__("air.simd_broadcast_first." S);
+
+#define METTLE_SIMD_BITS_AIR(T, S)                                            \
+   T __air_simd_and(T) __asm__("air.simd_and." S);                            \
+   T __air_simd_or(T) __asm__("air.simd_or." S);                              \
+   T __air_simd_xor(T) __asm__("air.simd_xor." S);
+
+METTLE_SIMD_AIR(float, "f32")
+METTLE_SIMD_AIR(half, "f16")
+METTLE_SIMD_AIR(int, "s.i32")
+METTLE_SIMD_AIR(uint, "u.i32")
+METTLE_SIMD_AIR(short, "s.i16")
+METTLE_SIMD_AIR(ushort, "u.i16")
+METTLE_SIMD_AIR(char, "s.i8")
+METTLE_SIMD_AIR(uchar, "u.i8")
+METTLE_SIMD_BITS_AIR(int, "s.i32")
+METTLE_SIMD_BITS_AIR(uint, "u.i32")
+METTLE_SIMD_BITS_AIR(short, "s.i16")
+METTLE_SIMD_BITS_AIR(ushort, "u.i16")
+METTLE_SIMD_BITS_AIR(char, "s.i8")
+METTLE_SIMD_BITS_AIR(uchar, "u.i8")
+
+uint2 __air_simd_shuffle(uint2, ushort) __asm__("air.simd_shuffle.u.v2i32");
+uint2 __air_simd_shuffle_up(uint2, ushort) __asm__("air.simd_shuffle_up.u.v2i32");
+uint2 __air_simd_shuffle_down(uint2, ushort) __asm__("air.simd_shuffle_down.u.v2i32");
+uint2 __air_simd_shuffle_xor(uint2, ushort) __asm__("air.simd_shuffle_xor.u.v2i32");
+uint2 __air_simd_shuffle_rotate_up(uint2, ushort) __asm__("air.simd_shuffle_rotate_up.u.v2i32");
+uint2 __air_simd_shuffle_rotate_down(uint2, ushort) __asm__("air.simd_shuffle_rotate_down.u.v2i32");
+uint2 __air_simd_broadcast(uint2, ushort) __asm__("air.simd_broadcast.u.v2i32");
+uint2 __air_simd_shuffle_and_fill_up(uint2, uint2, ushort, ushort) __asm__("air.simd_shuffle_and_fill_up.u.v2i32");
+uint2 __air_simd_shuffle_and_fill_down(uint2, uint2, ushort, ushort) __asm__("air.simd_shuffle_and_fill_down.u.v2i32");
+
+ushort __air_get_simdgroup_size(void) __asm__("air.get_simdgroup_size.i16");
+ushort __air_get_thread_index_in_simdgroup(void) __asm__("air.get_thread_index_in_simdgroup.i16");
+METAL_FUNC ushort __metal_get_simdgroup_size(ushort) { return __air_get_simdgroup_size(); }
+METAL_FUNC uint __metal_get_simdgroup_size(uint) { return __air_get_simdgroup_size(); }
+METAL_FUNC ushort __metal_get_thread_index_in_simdgroup(ushort) { return __air_get_thread_index_in_simdgroup(); }
+METAL_FUNC uint __metal_get_thread_index_in_simdgroup(uint) { return __air_get_thread_index_in_simdgroup(); }
+
+template <typename T>
+using __metal_simd_bits = metal::conditional_t<sizeof(T) == 1, uchar,
+                          metal::conditional_t<sizeof(T) == 2, ushort,
+                          metal::conditional_t<sizeof(T) == 4, uint, uint2>>>;
+
+template <typename T>
+struct __metal_simd_native : metal::false_type {};
+#define METTLE_SIMD_NATIVE(T) template <> struct __metal_simd_native<T> : metal::true_type {};
+METTLE_SIMD_NATIVE(float)
+METTLE_SIMD_NATIVE(half)
+METTLE_SIMD_NATIVE(int)
+METTLE_SIMD_NATIVE(uint)
+METTLE_SIMD_NATIVE(short)
+METTLE_SIMD_NATIVE(ushort)
+METTLE_SIMD_NATIVE(char)
+METTLE_SIMD_NATIVE(uchar)
+
+#define METTLE_SIMD_MOVE(op)                                                  \
+   template <typename T>                                                      \
+   METAL_FUNC T __metal_##op(T x, ushort l)                                   \
+   {                                                                          \
+      if constexpr (__metal_simd_native<T>::value)                            \
+         return __air_##op(x, l);                                             \
+      else if constexpr (metal::is_vector_v<T>) {                             \
+         T r = x;                                                             \
+         for (int i = 0; i < metal::vec_traits<T>::size; i++)                 \
+            r[i] = __metal_##op(typename metal::vec_traits<T>::element(x[i]), l); \
+         return r;                                                            \
+      } else {                                                                \
+         typedef __metal_simd_bits<T> B;                                      \
+         return __builtin_bit_cast(T, __air_##op(__builtin_bit_cast(B, x), l)); \
+      }                                                                       \
+   }
+
+METTLE_SIMD_MOVE(simd_shuffle)
+METTLE_SIMD_MOVE(simd_shuffle_up)
+METTLE_SIMD_MOVE(simd_shuffle_down)
+METTLE_SIMD_MOVE(simd_shuffle_xor)
+METTLE_SIMD_MOVE(simd_shuffle_rotate_up)
+METTLE_SIMD_MOVE(simd_shuffle_rotate_down)
+METTLE_SIMD_MOVE(simd_broadcast)
+
+#define METTLE_SIMD_FILL(op)                                                  \
+   template <typename T>                                                      \
+   METAL_FUNC T __metal_##op(T x, T f, ushort d, ushort m)                    \
+   {                                                                          \
+      if constexpr (__metal_simd_native<T>::value)                            \
+         return __air_##op(x, f, d, m);                                       \
+      else if constexpr (metal::is_vector_v<T>) {                             \
+         T r = x;                                                             \
+         typedef typename metal::vec_traits<T>::element E;                    \
+         for (int i = 0; i < metal::vec_traits<T>::size; i++)                 \
+            r[i] = __metal_##op(E(x[i]), E(f[i]), d, m);                      \
+         return r;                                                            \
+      } else {                                                                \
+         typedef __metal_simd_bits<T> B;                                      \
+         return __builtin_bit_cast(T, __air_##op(__builtin_bit_cast(B, x),    \
+                                                 __builtin_bit_cast(B, f), d, m)); \
+      }                                                                       \
+   }
+
+METTLE_SIMD_FILL(simd_shuffle_and_fill_up)
+METTLE_SIMD_FILL(simd_shuffle_and_fill_down)
+
+#define METTLE_SIMD_REDUCE(op)                                                \
+   template <typename T>                                                      \
+   METAL_FUNC T __metal_##op(T x)                                             \
+   {                                                                          \
+      if constexpr (metal::is_vector_v<T>) {                                  \
+         T r = x;                                                             \
+         for (int i = 0; i < metal::vec_traits<T>::size; i++)                 \
+            r[i] = __metal_##op(typename metal::vec_traits<T>::element(x[i])); \
+         return r;                                                            \
+      } else {                                                                \
+         return __air_##op(x);                                                \
+      }                                                                       \
+   }
+
+METTLE_SIMD_REDUCE(simd_sum)
+METTLE_SIMD_REDUCE(simd_product)
+METTLE_SIMD_REDUCE(simd_max)
+METTLE_SIMD_REDUCE(simd_min)
+METTLE_SIMD_REDUCE(simd_prefix_inclusive_sum)
+METTLE_SIMD_REDUCE(simd_prefix_exclusive_sum)
+METTLE_SIMD_REDUCE(simd_prefix_inclusive_product)
+METTLE_SIMD_REDUCE(simd_prefix_exclusive_product)
+METTLE_SIMD_REDUCE(simd_broadcast_first)
+#define METTLE_SIMD_BITWISE(op)                                               \
+   template <typename T>                                                      \
+   METAL_FUNC T __metal_##op(T x)                                             \
+   {                                                                          \
+      if constexpr (metal::is_vector_v<T>) {                                  \
+         T r = x;                                                             \
+         for (int i = 0; i < metal::vec_traits<T>::size; i++)                 \
+            r[i] = __metal_##op(typename metal::vec_traits<T>::element(x[i])); \
+         return r;                                                            \
+      } else if constexpr (metal::is_floating_point_v<T>) {                   \
+         typedef __metal_simd_bits<T> B;                                      \
+         return __builtin_bit_cast(T, __air_##op(__builtin_bit_cast(B, x)));  \
+      } else {                                                                \
+         return __air_##op(x);                                                \
+      }                                                                       \
+   }
+
+METTLE_SIMD_BITWISE(simd_and)
+METTLE_SIMD_BITWISE(simd_or)
+METTLE_SIMD_BITWISE(simd_xor)
+
+bool __air_simd_all(bool) __asm__("air.simd_all");
+bool __air_simd_any(bool) __asm__("air.simd_any");
+
+namespace metal {
+
+#define METTLE_MATH1(op, mode)                                                \
+   template <typename T>                                                      \
+   METAL_FUNC enable_if_t<is_floating_point_v<T>, T> op(T x)                  \
+   {                                                                          \
+      return __metal_##op(x, mode);                                           \
+   }                                                                          \
+   template <typename T, int N>                                               \
+   METAL_FUNC vec<T, N> op(vec<T, N> x)                                       \
+   {                                                                          \
+      vec<T, N> r;                                                            \
+      for (int i = 0; i < N; i++)                                             \
+         r[i] = __metal_##op(T(x[i]), mode);                                  \
+      return r;                                                               \
+   }
+
+#define METTLE_MATH2(op, mode)                                                \
+   template <typename T>                                                      \
+   METAL_FUNC enable_if_t<is_floating_point_v<T>, T> op(T x, T y)             \
+   {                                                                          \
+      return __metal_##op(x, y, mode);                                        \
+   }                                                                          \
+   template <typename T, int N>                                               \
+   METAL_FUNC vec<T, N> op(vec<T, N> x, vec<T, N> y)                          \
+   {                                                                          \
+      vec<T, N> r;                                                            \
+      for (int i = 0; i < N; i++)                                             \
+         r[i] = __metal_##op(T(x[i]), T(y[i]), mode);                         \
+      return r;                                                               \
+   }
+
+#define METTLE_MATH3(op, mode)                                                \
+   template <typename T>                                                      \
+   METAL_FUNC enable_if_t<is_floating_point_v<T>, T> op(T x, T y, T z)        \
+   {                                                                          \
+      return __metal_##op(x, y, z, mode);                                     \
+   }
+
+#define METTLE_MATH(mode)                                                     \
+   METTLE_MATH1(acos, mode)                                                   \
+   METTLE_MATH1(acosh, mode)                                                  \
+   METTLE_MATH1(asin, mode)                                                   \
+   METTLE_MATH1(asinh, mode)                                                  \
+   METTLE_MATH1(atan, mode)                                                   \
+   METTLE_MATH1(atanh, mode)                                                  \
+   METTLE_MATH1(ceil, mode)                                                   \
+   METTLE_MATH1(cos, mode)                                                    \
+   METTLE_MATH1(cosh, mode)                                                   \
+   METTLE_MATH1(cospi, mode)                                                  \
+   METTLE_MATH1(exp, mode)                                                    \
+   METTLE_MATH1(exp10, mode)                                                  \
+   METTLE_MATH1(exp2, mode)                                                   \
+   METTLE_MATH1(fabs, mode)                                                   \
+   METTLE_MATH1(floor, mode)                                                  \
+   METTLE_MATH1(fract, mode)                                                  \
+   METTLE_MATH1(log, mode)                                                    \
+   METTLE_MATH1(log10, mode)                                                  \
+   METTLE_MATH1(log2, mode)                                                   \
+   METTLE_MATH1(rint, mode)                                                   \
+   METTLE_MATH1(round, mode)                                                  \
+   METTLE_MATH1(rsqrt, mode)                                                  \
+   METTLE_MATH1(sin, mode)                                                    \
+   METTLE_MATH1(sinh, mode)                                                   \
+   METTLE_MATH1(sinpi, mode)                                                  \
+   METTLE_MATH1(sqrt, mode)                                                   \
+   METTLE_MATH1(tan, mode)                                                    \
+   METTLE_MATH1(tanh, mode)                                                   \
+   METTLE_MATH1(tanpi, mode)                                                  \
+   METTLE_MATH1(trunc, mode)                                                  \
+   METTLE_MATH2(atan2, mode)                                                  \
+   METTLE_MATH2(divide, mode)                                                 \
+   METTLE_MATH2(fmax, mode)                                                   \
+   METTLE_MATH2(fmin, mode)                                                   \
+   METTLE_MATH2(fmod, mode)                                                   \
+   METTLE_MATH2(pow, mode)                                                    \
+   METTLE_MATH2(powr, mode)                                                   \
+   METTLE_MATH3(fmax3, mode)                                                  \
+   METTLE_MATH3(fmin3, mode)                                                  \
+   METTLE_MATH3(fmedian3, mode)                                               \
+   template <typename T>                                                      \
+   METAL_FUNC enable_if_t<is_floating_point_v<T>, T> ldexp(T x, int k)        \
+   {                                                                          \
+      return __metal_ldexp(x, k, mode);                                       \
+   }
+
+METTLE_MATH(__METAL_MAYBE_FAST_MATH__)
+
+namespace fast {
+METTLE_MATH(__METAL_FAST_MATH__)
+}
+
+namespace precise {
+METTLE_MATH(__METAL_PRECISE_MATH__)
+}
+
+template <typename T>
+METAL_FUNC enable_if_t<is_floating_point_v<T>, T> fma(T x, T y, T z)
+{
+   return __metal_fma(x, y, z);
+}
+
+template <typename T, int N>
+METAL_FUNC vec<T, N> fma(vec<T, N> x, vec<T, N> y, vec<T, N> z)
+{
+   return x * y + z;
+}
+
+template <typename T>
+METAL_FUNC enable_if_t<is_floating_point_v<T>, T> nextafter(T x, T y)
+{
+   return __metal_nextafter(x, y);
+}
+
+template <typename T>
+METAL_FUNC enable_if_t<is_floating_point_v<T>, T> frexp(T x, thread int &e)
+{
+   return __metal_frexp(x, &e);
+}
+
+template <typename T>
+METAL_FUNC T abs(T x)
+{
+   if constexpr (is_floating_point_v<T>)
+      return fabs(x);
+   else
+      return x < T(0) ? T(-x) : x;
+}
+
+template <typename T, int N>
+METAL_FUNC vec<T, N> abs(vec<T, N> x)
+{
+   vec<T, N> r;
+   for (int i = 0; i < N; i++)
+      r[i] = abs(T(x[i]));
+   return r;
+}
+
+template <typename T>
+METAL_FUNC T min(T a, T b)
+{
+   if constexpr (is_floating_point_v<T>)
+      return fmin(a, b);
+   else
+      return a < b ? a : b;
+}
+
+template <typename T>
+METAL_FUNC T max(T a, T b)
+{
+   if constexpr (is_floating_point_v<T>)
+      return fmax(a, b);
+   else
+      return a < b ? b : a;
+}
+
+template <typename T, int N>
+METAL_FUNC vec<T, N> min(vec<T, N> a, vec<T, N> b)
+{
+   vec<T, N> r;
+   for (int i = 0; i < N; i++)
+      r[i] = min(T(a[i]), T(b[i]));
+   return r;
+}
+
+template <typename T, int N>
+METAL_FUNC vec<T, N> max(vec<T, N> a, vec<T, N> b)
+{
+   vec<T, N> r;
+   for (int i = 0; i < N; i++)
+      r[i] = max(T(a[i]), T(b[i]));
+   return r;
+}
+
+template <typename T>
+METAL_FUNC T clamp(T x, T lo, T hi)
+{
+   return min(max(x, lo), hi);
+}
+
+template <typename T>
+METAL_FUNC T saturate(T x)
+{
+   return clamp(x, T(0), T(1));
+}
+
+template <typename T>
+METAL_FUNC T mix(T x, T y, T a)
+{
+   return x + (y - x) * a;
+}
+
+template <typename T>
+METAL_FUNC T sign(T x)
+{
+   return x > T(0) ? T(1) : x < T(0) ? T(-1) : T(0);
+}
+
+template <typename T>
+METAL_FUNC T copysign(T x, T y)
+{
+   return __builtin_copysign(x, y);
+}
+
+template <typename T>
+METAL_FUNC T select(T a, T b, bool c)
+{
+   return c ? b : a;
+}
+
+template <typename T>
+METAL_FUNC bool isnan(T x)
+{
+   return __builtin_isnan(x);
+}
+
+template <typename T>
+METAL_FUNC bool isinf(T x)
+{
+   return __builtin_isinf(x);
+}
+
+template <typename T>
+METAL_FUNC bool isfinite(T x)
+{
+   return __builtin_isfinite(x);
+}
+
+template <typename T>
+METAL_FUNC bool signbit(T x)
+{
+   return __builtin_signbit(x);
+}
+
+template <typename T, int N>
+METAL_FUNC T dot(vec<T, N> a, vec<T, N> b)
+{
+   T r = T(0);
+   for (int i = 0; i < N; i++)
+      r += a[i] * b[i];
+   return r;
+}
+
+template <typename T>
+METAL_FUNC T popcount(T x)
+{
+   return T(__builtin_popcountg(make_unsigned_t<T>(x)));
+}
+
+template <typename T>
+METAL_FUNC T clz(T x)
+{
+   return T(__builtin_clzg(make_unsigned_t<T>(x), int(sizeof(T) * 8)));
+}
+
+template <typename T>
+METAL_FUNC T ctz(T x)
+{
+   return T(__builtin_ctzg(make_unsigned_t<T>(x), int(sizeof(T) * 8)));
+}
+
+#define METTLE_SIMD_OP1(op)                                                   \
+   template <typename T>                                                      \
+   METAL_FUNC T op(T x, ushort l)                                             \
+   {                                                                          \
+      return __metal_##op(x, l);                                              \
+   }
+
+METTLE_SIMD_OP1(simd_shuffle)
+METTLE_SIMD_OP1(simd_shuffle_up)
+METTLE_SIMD_OP1(simd_shuffle_down)
+METTLE_SIMD_OP1(simd_shuffle_xor)
+METTLE_SIMD_OP1(simd_shuffle_rotate_up)
+METTLE_SIMD_OP1(simd_shuffle_rotate_down)
+METTLE_SIMD_OP1(simd_broadcast)
+
+template <typename T>
+METAL_FUNC T simd_shuffle_and_fill_up(T x, T f, ushort d, ushort m)
+{
+   return __metal_simd_shuffle_and_fill_up(x, f, d, m);
+}
+
+template <typename T>
+METAL_FUNC T simd_shuffle_and_fill_up(T x, T f, ushort d)
+{
+   return __metal_simd_shuffle_and_fill_up(x, f, d, __metal_get_simdgroup_size(ushort()));
+}
+
+template <typename T>
+METAL_FUNC T simd_shuffle_and_fill_down(T x, T f, ushort d, ushort m)
+{
+   return __metal_simd_shuffle_and_fill_down(x, f, d, m);
+}
+
+template <typename T>
+METAL_FUNC T simd_shuffle_and_fill_down(T x, T f, ushort d)
+{
+   return __metal_simd_shuffle_and_fill_down(x, f, d, __metal_get_simdgroup_size(ushort()));
+}
+
+#define METTLE_SIMD_OP0(op)                                                   \
+   template <typename T>                                                      \
+   METAL_FUNC T op(T x)                                                       \
+   {                                                                          \
+      return __metal_##op(x);                                                 \
+   }
+
+METTLE_SIMD_OP0(simd_sum)
+METTLE_SIMD_OP0(simd_product)
+METTLE_SIMD_OP0(simd_max)
+METTLE_SIMD_OP0(simd_min)
+METTLE_SIMD_OP0(simd_prefix_inclusive_sum)
+METTLE_SIMD_OP0(simd_prefix_exclusive_sum)
+METTLE_SIMD_OP0(simd_prefix_inclusive_product)
+METTLE_SIMD_OP0(simd_prefix_exclusive_product)
+METTLE_SIMD_OP0(simd_broadcast_first)
+METTLE_SIMD_OP0(simd_and)
+METTLE_SIMD_OP0(simd_or)
+METTLE_SIMD_OP0(simd_xor)
+
+METAL_FUNC bool simd_all(bool x) { return __air_simd_all(x); }
+METAL_FUNC bool simd_any(bool x) { return __air_simd_any(x); }
+
+#define M_E_F 2.71828182845904523536028747135266250f
+#define M_LOG2E_F 1.44269504088896340735992468100189214f
+#define M_LOG10E_F 0.434294481903251827651128918916605082f
+#define M_LN2_F 0.693147180559945309417232121458176568f
+#define M_LN10_F 2.30258509299404568401799145468436421f
+#define M_PI_F 3.14159265358979323846264338327950288f
+#define M_PI_2_F 1.57079632679489661923132169163975144f
+#define M_PI_4_F 0.785398163397448309615660845819875721f
+#define M_1_PI_F 0.318309886183790671537767526745028724f
+#define M_2_PI_F 0.636619772367581343075535053490057448f
+#define M_2_SQRTPI_F 1.12837916709551257389615890312154517f
+#define M_SQRT2_F 1.41421356237309504880168872420969808f
+#define M_SQRT1_2_F 0.707106781186547524400844362104849039f
+#define M_E_H ((half)M_E_F)
+#define M_LOG2E_H ((half)M_LOG2E_F)
+#define M_LOG10E_H ((half)M_LOG10E_F)
+#define M_LN2_H ((half)M_LN2_F)
+#define M_LN10_H ((half)M_LN10_F)
+#define M_PI_H ((half)M_PI_F)
+#define M_PI_2_H ((half)M_PI_2_F)
+#define M_PI_4_H ((half)M_PI_4_F)
+#define M_1_PI_H ((half)M_1_PI_F)
+#define M_2_PI_H ((half)M_2_PI_F)
+#define M_2_SQRTPI_H ((half)M_2_SQRTPI_F)
+#define M_SQRT2_H ((half)M_SQRT2_F)
+#define M_SQRT1_2_H ((half)M_SQRT1_2_F)
+
+struct os_log {
+   constexpr os_log() {}
+   constexpr os_log(constant const char *, constant const char *) {}
+   constexpr os_log(constant const char *, constant const char *) constant {}
+
+   template <typename... A>
+   void log_debug(constant const char *, A...) const {}
+   template <typename... A>
+   void log_debug(constant const char *, A...) const constant {}
+   template <typename... A>
+   void log_info(constant const char *, A...) const {}
+   template <typename... A>
+   void log_info(constant const char *, A...) const constant {}
+   template <typename... A>
+   void log_error(constant const char *, A...) const {}
+   template <typename... A>
+   void log_error(constant const char *, A...) const constant {}
+};
+
+}
+
+using metal::__mettle_vec;

@@ -1,0 +1,62 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ecabcb7..2ae767e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -42,6 +42,7 @@ option(MLX_BUILD_GGUF "Include support for GGUF format" ON)
+ option(MLX_BUILD_SAFETENSORS "Include support for safetensors format" ON)
+ option(MLX_BUILD_PYTHON_STUBS "Build stub files for python bindings" ON)
+ option(MLX_METAL_JIT "Use JIT compilation for Metal kernels" OFF)
++option(MLX_METAL_METTLE "Build the Metal backend on Linux with Mettle" OFF)
+ option(MLX_USE_CCACHE "Use CCache for compilation cache when available" ON)
+ option(MLX_EXPORT_ALL_SYMBOLS "Export all symbols in the library" OFF)
+ option(BUILD_SHARED_LIBS "Build mlx as a shared library" OFF)
+@@ -73,7 +74,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+   endif()
+ elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+   # Enable the Metal backend by default on iOS; the caller selects the SDK.
+-else()
++elseif(NOT MLX_METAL_METTLE)
+   set(MLX_BUILD_METAL OFF)
+ endif()
+ 
+diff --git a/mlx/backend/metal/CMakeLists.txt b/mlx/backend/metal/CMakeLists.txt
+index cccaad8..c4b6766 100644
+--- a/mlx/backend/metal/CMakeLists.txt
++++ b/mlx/backend/metal/CMakeLists.txt
+@@ -161,7 +161,9 @@ if(NOT MLX_METAL_PATH)
+   set(MLX_METAL_PATH ${CMAKE_CURRENT_BINARY_DIR}/kernels/)
+ endif()
+ 
+-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/kernels)
++if(NOT MLX_METAL_METTLE)
++  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/kernels)
++endif()
+ 
+ target_compile_definitions(mlx
+                            PRIVATE METAL_PATH="${MLX_METAL_PATH}/mlx.metallib")
+diff --git a/mlx/backend/metal/fft.cpp b/mlx/backend/metal/fft.cpp
+index 100dc4f..3f9703e 100644
+--- a/mlx/backend/metal/fft.cpp
++++ b/mlx/backend/metal/fft.cpp
+@@ -366,7 +366,7 @@ std::pair<array, array> compute_bluestein_constants(
+       /* data_in= */ w_q_vec.data(),
+       /* data_out= */ w_q_ptr,
+       /* scale= */ 1.0f);
+-  return std::make_tuple(w_k, w_q);
++  return std::make_pair(w_k, w_q);
+ }
+ 
+ void multi_upload_bluestein_fft(
+diff --git a/mlx/backend/metal/make_compiled_preamble.sh b/mlx/backend/metal/make_compiled_preamble.sh
+index 1b1d9cf..eb98c11 100644
+--- a/mlx/backend/metal/make_compiled_preamble.sh
++++ b/mlx/backend/metal/make_compiled_preamble.sh
+@@ -31,7 +31,7 @@ OUTPUT_FILE=${OUTPUT_DIR}/${SRC_NAME}.cpp
+ mkdir -p "$OUTPUT_DIR"
+ 
+ # Use the metal compiler to get a list of headers (with depth)
+-CCC="xcrun -sdk macosx metal -x metal"
++CCC="${MLX_METAL_PREPROCESSOR:-xcrun -sdk macosx metal -x metal}"
+ HDRS=$( $CCC -I"$SRC_DIR" -I"$JIT_INCLUDES" -DMLX_METAL_JIT -E -P -CC -C -H "$INPUT_FILE" $CFLAGS -w 2>&1 1>/dev/null )
+ 
+ # Fail early if the Metal compiler returned errors instead of header paths.
