@@ -1,0 +1,4 @@
+air/ is derived from the AIR front end in hackios-xnu-userland
+(https://github.com/oosexgang/hackios-xnu-userland), as carried in Chlorophyll
+(https://github.com/ry-diffusion/Chlorophyll). Copyright (c) 2026 OOSEX GANG and
+the Darwin on redwood contributors, MIT licensed; see LICENSES/hackios-userland.txt.
