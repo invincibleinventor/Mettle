@@ -578,7 +578,14 @@ print_inst(struct printer *p, const struct air_inst *in)
       for (unsigned i = 1; i < in->num_operands; i++) {
          if (i > 1)
             fputs(", ", fp);
-         print_typed(p, in->operands[i]);
+         unsigned align = air_arg_align(p->m, in->paramattr, i - 1);
+         if (align) {
+            print_type(p, in->operands[i]->type);
+            fprintf(fp, " align %u ", align);
+            print_value(p, in->operands[i]);
+         } else {
+            print_typed(p, in->operands[i]);
+         }
       }
       fputc(')', fp);
       break;

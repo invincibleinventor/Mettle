@@ -4,6 +4,8 @@
  */
 
 #include <ctype.h>
+#include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <fcntl.h>
@@ -15,6 +17,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "util/disk_cache.h"
+#include "util/os_file.h"
 #include "util/ralloc.h"
 #include "util/string_buffer.h"
 
@@ -568,6 +572,10 @@ rewrite(struct compiler *c)
          if (n == 6 && !memcmp(s + b, "kernel", 6) && word_at(s, len, j, "void")) {
             FLUSH(b);
             copied = i;
+         } else if (n == 11 && !memcmp(s + b, "static_cast", 11) && j < len && s[j] == '<') {
+            FLUSH(b);
+            _mesa_string_buffer_append(out, "::metal::__mettle_static_cast");
+            copied = i;
          } else if (!after_operator && vector_type_name(s + b, n) && j < len && s[j] == '(') {
             FLUSH(b);
             _mesa_string_buffer_printf(out, "__mettle_vec<%.*s>", (int)n, s + b);
@@ -637,12 +645,18 @@ read_file(struct compiler *c, const char *file, size_t *size)
    return data;
 }
 
+static const char *
+clang_name(void)
+{
+   const char *clang = getenv("METTLE_CLANG");
+   return clang && *clang ? clang : "clang";
+}
+
 static bool
 run_clang(struct compiler *c, const char *const *args, unsigned num_args)
 {
-   const char *clang = getenv("METTLE_CLANG");
    const char **argv = ralloc_array(c->ctx, const char *, num_args + 2);
-   argv[0] = clang && *clang ? clang : "clang";
+   argv[0] = clang_name();
    memcpy(argv + 1, args, num_args * sizeof(*args));
    argv[num_args + 1] = NULL;
 
@@ -876,6 +890,110 @@ remove_dir(const char *dir)
    rmdir(dir);
 }
 
+static const char *
+include_dir(void *mem_ctx)
+{
+   const char *env = getenv("METTLE_MSL_INCLUDE");
+   if (env && *env)
+      return env;
+
+   Dl_info info;
+   if (dladdr((void *)include_dir, &info) && info.dli_fname) {
+      const char *slash = strrchr(info.dli_fname, '/');
+      if (slash) {
+         char *dir = ralloc_asprintf(mem_ctx, "%.*s/../share/mettle/msl/include",
+                                     (int)(slash - info.dli_fname), info.dli_fname);
+         struct stat st;
+         if (!stat(dir, &st) && S_ISDIR(st.st_mode))
+            return dir;
+      }
+   }
+   return METTLE_MSL_INCLUDE;
+}
+
+static int
+compare_names(const void *a, const void *b)
+{
+   return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static void
+hash_tree(void *ctx, struct mesa_blake3 *h, const char *dir, const char *rel)
+{
+   DIR *d = opendir(dir);
+   if (!d)
+      return;
+
+   char **names = NULL;
+   unsigned count = 0;
+   struct dirent *e;
+   while ((e = readdir(d))) {
+      if (e->d_name[0] == '.')
+         continue;
+      names = reralloc(ctx, names, char *, count + 1);
+      names[count++] = ralloc_strdup(ctx, e->d_name);
+   }
+   closedir(d);
+   if (count)
+      qsort(names, count, sizeof(*names), compare_names);
+
+   for (unsigned i = 0; i < count; i++) {
+      char *full = ralloc_asprintf(ctx, "%s/%s", dir, names[i]);
+      char *name = ralloc_asprintf(ctx, "%s/%s", rel, names[i]);
+      struct stat st;
+      if (stat(full, &st))
+         continue;
+      _mesa_blake3_update(h, name, strlen(name) + 1);
+      if (S_ISDIR(st.st_mode)) {
+         hash_tree(ctx, h, full, name);
+         continue;
+      }
+      size_t size = 0;
+      char *data = os_read_file(full, &size);
+      _mesa_blake3_update(h, &size, sizeof(size));
+      if (data)
+         _mesa_blake3_update(h, data, size);
+      free(data);
+   }
+}
+
+static void
+hash_clang(void *ctx, struct mesa_blake3 *h)
+{
+   const char *clang = clang_name();
+   _mesa_blake3_update(h, clang, strlen(clang) + 1);
+
+   const char *found = strchr(clang, '/') ? clang : NULL;
+   const char *path = getenv("PATH");
+   for (const char *p = path; !found && p && *p;) {
+      size_t len = strcspn(p, ":");
+      char *candidate = ralloc_asprintf(ctx, "%.*s/%s", (int)len, p, clang);
+      if (len && !access(candidate, X_OK))
+         found = candidate;
+      p += len + (p[len] == ':');
+   }
+
+   struct stat st;
+   if (found && !stat(found, &st)) {
+      _mesa_blake3_update(h, &st.st_ino, sizeof(st.st_ino));
+      _mesa_blake3_update(h, &st.st_size, sizeof(st.st_size));
+      _mesa_blake3_update(h, &st.st_mtim, sizeof(st.st_mtim));
+   }
+}
+
+void
+msl_compiler_id(blake3_hash id)
+{
+   void *ctx = ralloc_context(NULL);
+   struct mesa_blake3 h;
+   _mesa_blake3_init(&h);
+   disk_cache_get_function_identifier((void *)msl_compile, &h);
+   hash_tree(ctx, &h, include_dir(ctx), "");
+   hash_clang(ctx, &h);
+   _mesa_blake3_final(&h, id);
+   ralloc_free(ctx);
+}
+
 bool
 msl_compile(void *mem_ctx, const char *source, bool fast_math,
             struct msl_function **functions, unsigned *count, const char **error)
@@ -892,9 +1010,7 @@ msl_compile(void *mem_ctx, const char *source, bool fast_math,
    }
    c.dir = dir;
 
-   const char *include = getenv("METTLE_MSL_INCLUDE");
-   if (!include || !*include)
-      include = METTLE_MSL_INCLUDE;
+   const char *include = include_dir(c.ctx);
 
    const char *src = path(&c, "source.metal");
    const char *pre = path(&c, "preprocessed.ii");

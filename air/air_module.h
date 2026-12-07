@@ -182,6 +182,7 @@ struct air_inst {
    bool inbounds;
    bool tail;
    unsigned cc;
+   unsigned paramattr;
    const struct air_type *aux_type;
    unsigned num_operands;
    struct air_value **operands;
@@ -250,6 +251,11 @@ struct air_named_md {
    struct air_md **ops;
 };
 
+struct air_attr_list {
+   unsigned num_args;
+   unsigned *align;
+};
+
 struct air_module {
    void *mem_ctx;
    unsigned version;
@@ -279,6 +285,9 @@ struct air_module {
 
    const char **section_names;
    unsigned num_section_names;
+
+   unsigned num_attr_lists;
+   struct air_attr_list *attr_lists;
 
    char error[256];
 };
@@ -335,6 +344,7 @@ uint64_t air_type_alloc_size(const struct air_module *m, const struct air_type *
 unsigned air_type_abi_align(const struct air_module *m, const struct air_type *t);
 uint64_t air_struct_member_offset(const struct air_module *m, const struct air_type *t, unsigned i);
 
+unsigned air_arg_align(const struct air_module *m, unsigned list, unsigned arg);
 const struct air_function *air_module_find_function(const struct air_module *m, const char *name);
 const char *air_md_string(const struct air_md *md);
 

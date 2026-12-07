@@ -1,4 +1,6 @@
 option('mettle_build', type : 'string', value : '',
-       description : 'Directory holding libmettle.so')
+       description : 'Directory holding the libmettle.so to link against')
 option('metal_cpp', type : 'string', value : '',
        description : 'Directory holding Apple metal-cpp, to build the tests')
+option('libobjc_prefix', type : 'string', value : '',
+       description : 'Prefix holding the libobjc2 to build against')

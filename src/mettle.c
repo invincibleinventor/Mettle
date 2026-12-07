@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <xf86drm.h>
 
+#include "asahi/agx_state.h"
 #include "asahi/drm/asahi_drm_public.h"
 #include "compiler/glsl_types.h"
 #include "nir.h"
@@ -20,6 +21,8 @@
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
+#include "util/blob.h"
+#include "util/disk_cache.h"
 #include "util/driconf.h"
 #include "util/macros.h"
 #include "util/os_time.h"
@@ -42,6 +45,9 @@ struct mettle_device {
    struct pipe_screen *screen;
    struct pipe_context *pipe;
    const nir_shader_compiler_options *nir_options;
+   bool wide_matrix_accumulators;
+   bool wide_shifts;
+   struct disk_cache *msl_cache;
    driOptionCache option_info;
    driOptionCache option_cache;
    simple_mtx_t lock;
@@ -169,6 +175,16 @@ mettle_device_create(void)
    }
 
    dev->nir_options = dev->screen->nir_options[MESA_SHADER_COMPUTE];
+   enum agx_isa_encoding encoding = agx_chip_isa_encoding(agx_device(dev->screen)->chip);
+   dev->wide_matrix_accumulators =
+      encoding == AGX_ISA_ENCODING_AGX3C || encoding == AGX_ISA_ENCODING_AGX3D;
+   dev->wide_shifts = encoding != AGX_ISA_ENCODING_AGX2;
+
+   blake3_hash id;
+   char hex[BLAKE3_HEX_LEN];
+   msl_compiler_id(id);
+   _mesa_blake3_format(hex, id);
+   dev->msl_cache = disk_cache_create("mettle_msl", hex, 0);
    return dev;
 
 err:
@@ -182,6 +198,7 @@ mettle_device_destroy(struct mettle_device *dev)
    if (!dev)
       return;
 
+   disk_cache_destroy(dev->msl_cache);
    if (dev->pipe)
       dev->pipe->destroy(dev->pipe);
    if (dev->screen)
@@ -307,6 +324,63 @@ mettle_library_create(struct mettle_device *dev, const void *data, size_t size)
    return lib;
 }
 
+static unsigned
+cached_functions(struct disk_cache *cache, const cache_key key, void *mem_ctx,
+                 struct msl_function **functions)
+{
+   size_t size;
+   void *data = disk_cache_get(cache, key, &size);
+   if (!data)
+      return 0;
+
+   struct blob_reader blob;
+   blob_reader_init(&blob, data, size);
+   unsigned count = blob_read_uint32(&blob);
+   if (count > size) {
+      free(data);
+      return 0;
+   }
+   struct msl_function *out = ralloc_array(mem_ctx, struct msl_function, MAX2(count, 1));
+   for (unsigned i = 0; i < count && !blob.overrun; i++) {
+      const char *name = blob_read_string(&blob);
+      uint32_t bytes = blob_read_uint32(&blob);
+      const void *bitcode = blob_read_bytes(&blob, bytes);
+      if (blob.overrun)
+         break;
+      out[i] = (struct msl_function){
+         ralloc_strdup(mem_ctx, name),
+         ralloc_memdup(mem_ctx, bitcode, bytes),
+         bytes,
+      };
+   }
+
+   bool ok = count && !blob.overrun && blob.current == blob.end;
+   free(data);
+   if (!ok) {
+      ralloc_free(out);
+      return 0;
+   }
+   *functions = out;
+   return count;
+}
+
+static void
+cache_functions(struct disk_cache *cache, const cache_key key,
+                const struct msl_function *functions, unsigned count)
+{
+   struct blob blob;
+   blob_init(&blob);
+   blob_write_uint32(&blob, count);
+   for (unsigned i = 0; i < count; i++) {
+      blob_write_string(&blob, functions[i].name);
+      blob_write_uint32(&blob, functions[i].size);
+      blob_write_bytes(&blob, functions[i].bitcode, functions[i].size);
+   }
+   if (!blob.out_of_memory)
+      disk_cache_put(cache, key, blob.data, blob.size, NULL);
+   blob_finish(&blob);
+}
+
 struct mettle_library *
 mettle_library_create_from_source(struct mettle_device *dev, const char *source,
                                   bool fast_math)
@@ -322,11 +396,26 @@ mettle_library_create_from_source(struct mettle_device *dev, const char *source,
 
    struct msl_function *functions = NULL;
    unsigned count = 0;
-   const char *why = NULL;
-   if (!msl_compile(lib->mem_ctx, source, fast_math, &functions, &count, &why)) {
-      fail(dev, "%s", why);
-      mettle_library_destroy(lib);
-      return NULL;
+   cache_key key;
+   if (dev->msl_cache) {
+      struct {
+         uint8_t fast_math;
+         blake3_hash source;
+      } id = {fast_math};
+      _mesa_blake3_compute(source, strlen(source), id.source);
+      disk_cache_compute_key(dev->msl_cache, &id, sizeof(id), key);
+      count = cached_functions(dev->msl_cache, key, lib->mem_ctx, &functions);
+   }
+
+   if (!functions) {
+      const char *why = NULL;
+      if (!msl_compile(lib->mem_ctx, source, fast_math, &functions, &count, &why)) {
+         fail(dev, "%s", why);
+         mettle_library_destroy(lib);
+         return NULL;
+      }
+      if (dev->msl_cache)
+         cache_functions(dev->msl_cache, key, functions, count);
    }
 
    lib->lib.functions = ralloc_array(lib->mem_ctx, struct air_metallib_function, count);
@@ -452,8 +541,11 @@ compile_pipeline(struct mettle_pipeline *p, nir_shader *nir)
    optimize(nir);
    if (mettle_promote_scratch(nir))
       optimize(nir);
+   if (p->dev->wide_matrix_accumulators)
+      NIR_PASS(_, nir, mettle_widen_matrix_accumulators);
+   if (p->dev->wide_shifts)
+      NIR_PASS(_, nir, mettle_widen_small_shifts);
    p->used_buffers = used_buffers(nir);
-
 
    const struct pipe_compute_state state = {
       .ir_type = PIPE_SHADER_IR_NIR,

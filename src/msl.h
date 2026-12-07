@@ -9,6 +9,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include "util/mesa-blake3.h"
+
 struct msl_function {
    const char *name;
    const void *bitcode;
@@ -18,5 +20,7 @@ struct msl_function {
 bool msl_compile(void *mem_ctx, const char *source, bool fast_math,
                  struct msl_function **functions, unsigned *count,
                  const char **error);
+
+void msl_compiler_id(blake3_hash id);
 
 #endif

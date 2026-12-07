@@ -274,18 +274,26 @@ struct gemm_params {
    int batch_ndim;
 };
 
-static void
-test_gemm(struct context *ctx, int m, int n, int k)
+static float
+element(const void *p, size_t i, bool half)
 {
-   const char *kernel = "steel_gemm_fused_nn_float32_float32_bm64_bn64_bk16_wm2_wn2";
+   return half ? (float)((const _Float16 *)p)[i] : ((const float *)p)[i];
+}
+
+static void
+test_gemm(struct context *ctx, int m, int n, int k, bool half)
+{
+   const char *kernel = half ? "steel_gemm_fused_nn_float16_float16_bm64_bn64_bk16_wm2_wn2"
+                             : "steel_gemm_fused_nn_float32_float32_bm64_bn64_bk16_wm2_wn2";
    const int bm = 64, bn = 64, bk = 16, wm = 2, wn = 2;
+   const size_t size = half ? 2 : 4;
 
    struct mettle_constant constants[] = {
       {10, 0}, {100, 0}, {110, 0},
       {200, m % bm == 0}, {201, n % bn == 0}, {202, k % bk == 0},
    };
    char name[96];
-   snprintf(name, sizeof(name), "steel_gemm %dx%dx%d", m, n, k);
+   snprintf(name, sizeof(name), "steel_gemm %s %dx%dx%d", half ? "f16" : "f32", m, n, k);
 
    struct mettle_pipeline *p = mettle_pipeline_create_specialized(
       ctx->lib, kernel, constants, sizeof(constants) / sizeof(constants[0]));
@@ -295,18 +303,26 @@ test_gemm(struct context *ctx, int m, int n, int k)
       return;
    }
 
-   struct mettle_buffer *a = mettle_buffer_create(ctx->dev, (size_t)m * k * 4);
-   struct mettle_buffer *b = mettle_buffer_create(ctx->dev, (size_t)k * n * 4);
-   struct mettle_buffer *d = mettle_buffer_create(ctx->dev, (size_t)m * n * 4);
-   float *pa = mettle_buffer_contents(a), *pb = mettle_buffer_contents(b);
-   float *pd = mettle_buffer_contents(d);
+   struct mettle_buffer *a = mettle_buffer_create(ctx->dev, (size_t)m * k * size);
+   struct mettle_buffer *b = mettle_buffer_create(ctx->dev, (size_t)k * n * size);
+   struct mettle_buffer *d = mettle_buffer_create(ctx->dev, (size_t)m * n * size);
+   void *pa = mettle_buffer_contents(a), *pb = mettle_buffer_contents(b);
+   void *pd = mettle_buffer_contents(d);
 
    unsigned seed = 5;
-   for (size_t i = 0; i < (size_t)m * k; i++)
-      pa[i] = lcg(&seed);
-   for (size_t i = 0; i < (size_t)k * n; i++)
-      pb[i] = lcg(&seed);
-   memset(pd, 0, (size_t)m * n * 4);
+   for (size_t i = 0; i < (size_t)m * k; i++) {
+      if (half)
+         ((_Float16 *)pa)[i] = (_Float16)lcg(&seed);
+      else
+         ((float *)pa)[i] = lcg(&seed);
+   }
+   for (size_t i = 0; i < (size_t)k * n; i++) {
+      if (half)
+         ((_Float16 *)pb)[i] = (_Float16)lcg(&seed);
+      else
+         ((float *)pb)[i] = lcg(&seed);
+   }
+   memset(pd, 0, (size_t)m * n * size);
 
    struct gemm_params params = {
       .m = m, .n = n, .k = k,
@@ -352,8 +368,10 @@ test_gemm(struct context *ctx, int m, int n, int k)
          }
          double want = 0;
          for (int x = 0; x < k; x++)
-            want += (double)pa[(size_t)i * k + x] * pb[(size_t)x * n + j];
-         bad += !close_enough(pd[(size_t)i * n + j], (float)want, 1e-3f);
+            want += (double)element(pa, (size_t)i * k + x, half) *
+                    element(pb, (size_t)x * n + j, half);
+         bad += !close_enough(element(pd, (size_t)i * n + j, half), (float)want,
+                              half ? 1e-2f : 1e-3f);
       }
       total = checks;
    } else {
@@ -469,13 +487,20 @@ main(int argc, char **argv)
    test_scan(&ctx, 4096);
    test_scan(&ctx, 6000);
    test_scan(&ctx, 50000);
-   test_gemm(&ctx, 128, 128, 64);
-   test_gemm(&ctx, 256, 192, 512);
-   test_gemm(&ctx, 100, 70, 50);
-   test_gemm(&ctx, 1024, 1024, 1024);
-   test_gemm(&ctx, 2048, 2048, 2048);
-   test_gemm(&ctx, 4096, 4096, 4096);
-   test_gemm(&ctx, 4096, 4096, 4096);
+   test_gemm(&ctx, 128, 128, 64, false);
+   test_gemm(&ctx, 256, 192, 512, false);
+   test_gemm(&ctx, 100, 70, 50, false);
+   test_gemm(&ctx, 300, 129, 257, false);
+   test_gemm(&ctx, 1024, 1024, 1024, false);
+   test_gemm(&ctx, 2048, 2048, 2048, false);
+   test_gemm(&ctx, 4096, 4096, 4096, false);
+   test_gemm(&ctx, 128, 128, 64, true);
+   test_gemm(&ctx, 300, 128, 256, true);
+   test_gemm(&ctx, 256, 129, 257, true);
+   test_gemm(&ctx, 300, 128, 257, true);
+   test_gemm(&ctx, 100, 70, 50, true);
+   test_gemm(&ctx, 128, 128, 17, true);
+   test_gemm(&ctx, 2048, 2048, 2048, true);
 
    printf("%u passed, %u failed\n", ctx.passed, ctx.failed);
 

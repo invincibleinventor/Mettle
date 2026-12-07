@@ -20,20 +20,42 @@ index ecabcb7..2ae767e 100644
  endif()
  
 diff --git a/mlx/backend/metal/CMakeLists.txt b/mlx/backend/metal/CMakeLists.txt
-index cccaad8..c4b6766 100644
+index cccaad8..21ac8e0 100644
 --- a/mlx/backend/metal/CMakeLists.txt
 +++ b/mlx/backend/metal/CMakeLists.txt
-@@ -161,7 +161,9 @@ if(NOT MLX_METAL_PATH)
+@@ -161,7 +161,15 @@ if(NOT MLX_METAL_PATH)
    set(MLX_METAL_PATH ${CMAKE_CURRENT_BINARY_DIR}/kernels/)
  endif()
  
 -add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/kernels)
-+if(NOT MLX_METAL_METTLE)
+-
+-target_compile_definitions(mlx
+-                           PRIVATE METAL_PATH="${MLX_METAL_PATH}/mlx.metallib")
++if(MLX_METAL_METTLE)
++  include(GNUInstallDirs)
++  install(
++    FILES ${MLX_METAL_PATH}/mlx.metallib
++    DESTINATION ${CMAKE_INSTALL_LIBDIR}
++    COMPONENT metallib)
++  target_compile_definitions(mlx PRIVATE METAL_PATH="mlx.metallib")
++else()
 +  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/kernels)
++  target_compile_definitions(
++    mlx PRIVATE METAL_PATH="${MLX_METAL_PATH}/mlx.metallib")
 +endif()
- 
- target_compile_definitions(mlx
-                            PRIVATE METAL_PATH="${MLX_METAL_PATH}/mlx.metallib")
+diff --git a/mlx/backend/metal/compiled.cpp b/mlx/backend/metal/compiled.cpp
+index 853cfbf..4b18d8a 100644
+--- a/mlx/backend/metal/compiled.cpp
++++ b/mlx/backend/metal/compiled.cpp
+@@ -144,7 +144,7 @@ inline void build_kernel(
+     } else if (ndim == 2) {
+       int offset = i * ndim;
+       os += fmt::format(
+-          "elem_to_loc_2<{0}>({{pos.x, pos.y}}, in_strides + {1});\n",
++          "elem_to_loc_2<{0}>(uint2(pos.x, pos.y), in_strides + {1});\n",
+           idx_type,
+           offset);
+     } else if (ndim == 3) {
 diff --git a/mlx/backend/metal/fft.cpp b/mlx/backend/metal/fft.cpp
 index 100dc4f..3f9703e 100644
 --- a/mlx/backend/metal/fft.cpp
@@ -60,3 +82,68 @@ index 1b1d9cf..eb98c11 100644
  HDRS=$( $CCC -I"$SRC_DIR" -I"$JIT_INCLUDES" -DMLX_METAL_JIT -E -P -CC -C -H "$INPUT_FILE" $CFLAGS -w 2>&1 1>/dev/null )
  
  # Fail early if the Metal compiler returned errors instead of header paths.
+diff --git a/mlx/backend/metal/primitives.cpp b/mlx/backend/metal/primitives.cpp
+index 6e90d00..235de6c 100644
+--- a/mlx/backend/metal/primitives.cpp
++++ b/mlx/backend/metal/primitives.cpp
+@@ -131,7 +131,13 @@ void ArgReduce::eval_gpu(const std::vector<array>& inputs, array& out) {
+ }
+ 
+ void Load::eval_gpu(const std::vector<array>& inputs, array& out) {
+-  throw std::runtime_error("[Load::eval_gpu] Not implemented.");
++  if (swap_endianness_) {
++    throw std::runtime_error("[Load::eval_gpu] Big endian files not supported.");
++  }
++  out.set_data(allocator::malloc(out.nbytes()));
++  if (out.nbytes() > 0) {
++    reader_->read(out.data<char>(), out.nbytes(), offset_);
++  }
+ }
+ 
+ void RandomBits::eval_gpu(const std::vector<array>& inputs, array& out) {
+diff --git a/mlx/io/load.cpp b/mlx/io/load.cpp
+index 3051f6e..fc88b1d 100644
+--- a/mlx/io/load.cpp
++++ b/mlx/io/load.cpp
+@@ -17,6 +17,7 @@
+ #endif // _WIN32
+ 
+ #include "mlx/backend/cuda/cuda.h"
++#include "mlx/device.h"
+ #include "mlx/io.h"
+ #include "mlx/io/load.h"
+ #include "mlx/ops.h"
+@@ -329,7 +330,9 @@ array load(std::shared_ptr<io::Reader> in_stream, StreamOrDevice s) {
+     throw std::runtime_error("[load] Failed to open " + in_stream->label());
+   }
+ 
+-  auto stream = cu::is_available() ? to_stream(s) : to_stream(s, Device::cpu);
++  auto stream = cu::is_available() || !is_available(Device::cpu)
++      ? to_stream(s)
++      : to_stream(s, Device::cpu);
+ 
+   ////////////////////////////////////////////////////////
+   // Read header and prepare array details
+diff --git a/mlx/io/safetensors.cpp b/mlx/io/safetensors.cpp
+index ac4ee1a..88f923f 100644
+--- a/mlx/io/safetensors.cpp
++++ b/mlx/io/safetensors.cpp
+@@ -6,6 +6,7 @@
+ #include <stack>
+ 
+ #include "mlx/backend/cuda/cuda.h"
++#include "mlx/device.h"
+ #include "mlx/io.h"
+ #include "mlx/io/load.h"
+ #include "mlx/ops.h"
+@@ -119,7 +120,9 @@ SafetensorsLoad load_safetensors(
+     throw std::runtime_error(msg.str());
+   }
+ 
+-  auto stream = cu::is_available() ? to_stream(s) : to_stream(s, Device::cpu);
++  auto stream = cu::is_available() || !is_available(Device::cpu)
++      ? to_stream(s)
++      : to_stream(s, Device::cpu);
+ 
+   uint64_t jsonHeaderLength = 0;
+   // This is the same limit as in the original Rust Safetensors code.

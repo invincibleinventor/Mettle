@@ -2,3 +2,21 @@ air/ is derived from the AIR front end in hackios-xnu-userland
 (https://github.com/oosexgang/hackios-xnu-userland), as carried in Chlorophyll
 (https://github.com/ry-diffusion/Chlorophyll). Copyright (c) 2026 OOSEX GANG and
 the Darwin on redwood contributors, MIT licensed; see LICENSES/hackios-userland.txt.
+
+bin/build fetches the following at the versions pinned in bin/sources. None of
+them is stored in this repository.
+
+- Mesa, Aurora Silicon fork (https://github.com/aurora-silicon/mesa), MIT, with
+  the patches in mesa/ applied. Its Apple GPU driver and compiler are linked
+  into libmettle.so.
+- libobjc2 (https://github.com/gnustep/libobjc2), MIT. Installed privately
+  under lib/mettle for libMetal.so.
+- MLX (https://github.com/ml-explore/mlx), MIT, with mlx/linux-metal.patch
+  applied. Built as the mlx Python package.
+- mlx.metallib from the mlx-metal wheel on PyPI, MIT, built by the MLX authors.
+  Shipped unchanged inside the mlx Python package.
+- metal-cpp (https://developer.apple.com/metal/cpp/), Apache-2.0. Used to build
+  MLX and the tests.
+- nanobind (BSD-3-Clause), fmt (MIT) and nlohmann/json (MIT), at the versions
+  MLX itself pins. Built into the mlx Python package.
+- robin-map (MIT), used to build libobjc2.

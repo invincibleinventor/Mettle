@@ -544,9 +544,15 @@ ptr_is_address(const struct air_ptr *p)
 }
 
 static bool
-scratch_rooted(const struct air_value *v, const struct air_inst **seen,
+scratch_rooted(struct air_ctx *c, const struct air_value *v, const struct air_inst **seen,
                unsigned *num_seen, unsigned depth)
 {
+   if (v && v->kind == AIR_VALUE_ARGUMENT) {
+      struct hash_entry *e = _mesa_hash_table_search(c->values, v);
+      const struct air_val *arg = e ? e->data : NULL;
+      return arg && arg->kind == AIR_VAL_PTR && arg->ptr.class == AIR_PTR_SCRATCH;
+   }
+
    const struct air_inst *in = air_value_as_inst(v);
    if (!in || depth > 64)
       return false;
@@ -556,13 +562,13 @@ scratch_rooted(const struct air_value *v, const struct air_inst **seen,
       return !(in->aux_type && in->aux_type->kind == AIR_TYPE_ARRAY &&
                in->aux_type->elem && in->aux_type->elem->kind == AIR_TYPE_POINTER);
    case AIR_OP_GEP:
-      return scratch_rooted(in->operands[0], seen, num_seen, depth + 1);
+      return scratch_rooted(c, in->operands[0], seen, num_seen, depth + 1);
    case AIR_OP_CAST:
       return (in->sub == AIR_CAST_BITCAST || in->sub == AIR_CAST_ADDRSPACECAST) &&
-             scratch_rooted(in->operands[0], seen, num_seen, depth + 1);
+             scratch_rooted(c, in->operands[0], seen, num_seen, depth + 1);
    case AIR_OP_SELECT:
-      return scratch_rooted(in->operands[1], seen, num_seen, depth + 1) &&
-             scratch_rooted(in->operands[2], seen, num_seen, depth + 1);
+      return scratch_rooted(c, in->operands[1], seen, num_seen, depth + 1) &&
+             scratch_rooted(c, in->operands[2], seen, num_seen, depth + 1);
    case AIR_OP_PHI:
       for (unsigned i = 0; i < *num_seen; i++)
          if (seen[i] == in)
@@ -571,7 +577,7 @@ scratch_rooted(const struct air_value *v, const struct air_inst **seen,
          return false;
       seen[(*num_seen)++] = in;
       for (unsigned i = 0; i < in->num_operands; i++)
-         if (!scratch_rooted(in->operands[i], seen, num_seen, depth + 1))
+         if (!scratch_rooted(c, in->operands[i], seen, num_seen, depth + 1))
             return false;
       return true;
    default:
@@ -580,7 +586,7 @@ scratch_rooted(const struct air_value *v, const struct air_inst **seen,
 }
 
 static bool
-phi_is_address(const struct air_inst *in)
+phi_is_address(struct air_ctx *c, const struct air_inst *in)
 {
    unsigned as = in->base.type->addrspace;
    if (addrspace_is_address(as))
@@ -589,7 +595,7 @@ phi_is_address(const struct air_inst *in)
       return false;
    const struct air_inst *seen[64];
    unsigned num_seen = 0;
-   return scratch_rooted(&in->base, seen, &num_seen, 0);
+   return scratch_rooted(c, &in->base, seen, &num_seen, 0);
 }
 
 static nir_def *
@@ -2340,8 +2346,9 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       nir_def *x = air_get_ssa(c, in->operands[0]);
       if (!x)
          return false;
-      nir_def *r = air_type_is_bfloat(in->base.type) ? nir_ixor_imm(&c->b, x, 0x8000)
-                                                     : nir_fneg(&c->b, x);
+      nir_def *r = air_type_is_bfloat(in->base.type)
+                      ? nir_ixor(&c->b, x, nir_imm_intN_t(&c->b, 0x8000, x->bit_size))
+                      : nir_fneg(&c->b, x);
       air_set(c, &in->base, air_val_ssa(c, r));
       return true;
    }
@@ -3761,7 +3768,7 @@ translate_body(struct air_ctx *c)
             continue;
          if (in->base.type->kind == AIR_TYPE_POINTER) {
             unsigned as = in->base.type->addrspace;
-            if (phi_is_address(in))
+            if (phi_is_address(c, in))
                _mesa_hash_table_insert(c->phi_regs, (void *)((uintptr_t)in | 2),
                                        nir_decl_reg(&entry, 1, as == 3 || as == 0 ? 32 : 64, 0));
             continue;

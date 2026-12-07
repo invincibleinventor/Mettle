@@ -1,0 +1,31 @@
+--- a/src/compiler/nir/nir_opt_phi_precision.c
++++ b/src/compiler/nir/nir_opt_phi_precision.c
+@@ -195,6 +195,15 @@
+    return nir_alu_type_get_base_type(nir_op_infos[op].output_type);
+ }
+ 
++static unsigned
++loop_depth(nir_block *block)
++{
++   unsigned depth = 0;
++   for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent)
++      depth += node->type == nir_cf_node_loop;
++   return depth;
++}
++
+ /* Try to move narrowing instructions consuming the phi into the phi's
+  * sources to reduce the phi's precision:
+  */
+@@ -207,6 +216,12 @@
+    if (phi->def.bit_size != 32)
+       return false;
+ 
++   unsigned depth = loop_depth(phi->instr.block);
++   nir_foreach_phi_src(src, phi) {
++      if (loop_depth(nir_def_instr(src->src.ssa)->block) > depth)
++         return false;
++   }
++
+    /* Are the only uses of the phi conversion instructions, and
+     * are they all the same conversion?
+     */

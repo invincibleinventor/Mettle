@@ -11,5 +11,7 @@
 bool mettle_count_loops(nir_shader *nir);
 bool mettle_promote_scratch(nir_shader *nir);
 bool mettle_fold_phi_cycles(nir_shader *nir);
+bool mettle_widen_matrix_accumulators(nir_shader *nir);
+bool mettle_widen_small_shifts(nir_shader *nir);
 
 #endif

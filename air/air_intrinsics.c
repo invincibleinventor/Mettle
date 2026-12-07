@@ -69,6 +69,51 @@ air_fmod(nir_builder *b, nir_def *x, nir_def *y)
    return nir_bcsel(b, nir_feq_imm(b, r, 0.0), sx, r);
 }
 
+static nir_def *
+air_log1p(nir_builder *b, nir_def *y)
+{
+   nir_def *u = nir_fadd_imm(b, y, 1.0);
+   nir_def *d = nir_fadd_imm(b, u, -1.0);
+   nir_def *l = nir_fmul_imm(b, nir_flog2(b, u), M_LN2);
+   nir_def *corrected = nir_bcsel(b, nir_fge_imm(b, y, 0x1p24), l,
+                                  nir_fmul(b, l, nir_fdiv(b, y, d)));
+   return nir_bcsel(b, nir_feq_imm(b, d, 0.0), y, corrected);
+}
+
+static nir_def *
+air_inverse_hyperbolic(nir_builder *b, const char *op, nir_def *x)
+{
+   uint32_t was = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
+
+   unsigned bits = x->bit_size;
+   nir_def *v = nir_f2f32(b, x);
+   nir_def *a = nir_fabs(b, v);
+   nir_def *huge = nir_fadd_imm(b, nir_fmul_imm(b, nir_flog2(b, a), M_LN2), M_LN2);
+   nir_def *r;
+
+   if (!strcmp(op, "acosh")) {
+      nir_def *m = nir_fadd_imm(b, v, -1.0);
+      nir_def *root = nir_fsqrt(b, nir_fmul(b, m, nir_fadd_imm(b, v, 1.0)));
+      r = nir_bcsel(b, nir_fge_imm(b, v, 0x1p28), huge, air_log1p(b, nir_fadd(b, m, root)));
+   } else {
+      if (!strcmp(op, "asinh")) {
+         nir_def *t = nir_fmul(b, a, a);
+         nir_def *q = nir_fdiv(b, t, nir_fadd_imm(b, nir_fsqrt(b, nir_fadd_imm(b, t, 1.0)), 1.0));
+         r = nir_bcsel(b, nir_fge_imm(b, a, 0x1p28), huge, air_log1p(b, nir_fadd(b, a, q)));
+      } else {
+         nir_def *q = nir_fdiv(b, nir_fmul_imm(b, a, 2.0),
+                               nir_fsub(b, nir_imm_float(b, 1.0), a));
+         r = nir_fmul_imm(b, air_log1p(b, q), 0.5);
+      }
+      r = nir_bcsel(b, nir_ilt_imm(b, v, 0), nir_fneg(b, r), r);
+   }
+
+   r = nir_f2fN(b, r, bits);
+   b->fp_math_ctrl = was;
+   return r;
+}
+
 static nir_op
 simd_reduction(const char *op, bool is_float, bool is_signed)
 {
@@ -190,6 +235,10 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_bcsel(&c->b, regular,
                     nir_fdiv(&c->b, nir_fsub(&c->b, ex, enx), nir_fadd(&c->b, ex, enx)),
                     a[0]);
+   } else if (!strcmp(op, "asinh") || !strcmp(op, "acosh") || !strcmp(op, "atanh") ||
+              !strcmp(op, "fast_asinh") || !strcmp(op, "fast_acosh") ||
+              !strcmp(op, "fast_atanh")) {
+      r = air_inverse_hyperbolic(&c->b, op + (op[0] == 'f' ? 5 : 0), a[0]);
    } else if (!strcmp(op, "fast_exp") || !strcmp(op, "exp")) {
       r = nir_fexp2(&c->b, nir_fmul_imm(&c->b, a[0], M_LOG2E));
    } else if (!strcmp(op, "fast_exp2") || !strcmp(op, "exp2")) {
@@ -732,14 +781,17 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       if (!air_const_uint(in->operands[3], &bytes))
          return air_error(c, "intrinsic: memcpy of a run-time length");
 
-      if (bytes % 4)
-         return air_error(c, "intrinsic: memcpy of %u bytes", (unsigned)bytes);
-      for (uint64_t off = 0; off < bytes; off += 4) {
+      unsigned align = MIN2(air_arg_align(c->m, in->paramattr, 0),
+                            air_arg_align(c->m, in->paramattr, 1));
+      unsigned step = 4;
+      while (step > 1 && (!align || align % step || bytes % step))
+         step /= 2;
+      const struct air_type word = { .kind = AIR_TYPE_INT, .bits = step * 8 };
+      for (uint64_t off = 0; off < bytes; off += step) {
          struct air_ptr s = air_ptr_add(c, src->ptr, nir_imm_int(&c->b, off));
          struct air_ptr d = air_ptr_add(c, dst->ptr, nir_imm_int(&c->b, off));
-         static const struct air_type u32 = { .kind = AIR_TYPE_INT, .bits = 32 };
-         nir_def *v = air_load_ptr(c, s, &u32, 4);
-         if (!v || !air_store_ptr(c, d, v, 4))
+         nir_def *v = air_load_ptr(c, s, &word, step);
+         if (!v || !air_store_ptr(c, d, v, step))
             return false;
       }
       return true;

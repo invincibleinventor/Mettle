@@ -186,6 +186,25 @@ template <typename From, typename To> struct is_convertible
    : integral_constant<bool, __is_convertible(From, To)> {};
 template <typename From, typename To> constexpr bool is_convertible_v = is_convertible<From, To>::value;
 
+template <typename T, typename U> struct __mettle_fp16_pair
+   : integral_constant<bool, (is_same_v<T, half> && is_same_v<U, bfloat>) ||
+                             (is_same_v<T, bfloat> && is_same_v<U, half>)> {};
+
+template <typename T, typename U, typename enable_if<!__is_reference(T), int>::type = 0>
+METAL_FUNC constexpr T __mettle_static_cast(U u)
+{
+   if constexpr (__mettle_fp16_pair<decay_t<T>, decay_t<U>>::value)
+      return (T)(float)u;
+   else
+      return (T)u;
+}
+
+template <typename T, typename U, typename enable_if<__is_reference(T), int>::type = 0>
+METAL_FUNC constexpr T __mettle_static_cast(U &&u)
+{
+   return (T)((U &&)u);
+}
+
 template <typename V, typename A>
 METAL_FUNC void __mettle_vec_put(thread V &r, thread int &at, A a)
 {
@@ -202,7 +221,10 @@ template <typename V, typename A>
 METAL_FUNC V __mettle_vec_from(A a)
 {
    typedef typename vec_traits<V>::element E;
-   if constexpr (is_vector_v<A>)
+   if constexpr (is_vector_v<A> &&
+                 __mettle_fp16_pair<E, typename vec_traits<A>::element>::value)
+      return __builtin_convertvector(__builtin_convertvector(a, vec<float, vec_traits<A>::size>), V);
+   else if constexpr (is_vector_v<A>)
       return __builtin_convertvector(a, V);
    else
       return (V)(static_cast<E>(a));

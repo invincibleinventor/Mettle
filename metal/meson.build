@@ -6,16 +6,21 @@ project(
   ['c', 'objc'],
   version : '0.1.0',
   license : 'MIT',
-  default_options : ['buildtype=debugoptimized', 'warning_level=2'],
+  meson_version : '>= 1.1',
+  default_options : ['buildtype=release', 'warning_level=2'],
 )
 
-mettle_root = get_option('mettle_build')
+mettle_build = get_option('mettle_build')
+objc_prefix = get_option('libobjc_prefix')
 
-dep_objc = dependency('libobjc')
+dep_objc = declare_dependency(
+  compile_args : ['-isystem', objc_prefix / 'include'],
+  link_args : ['-L' + objc_prefix / 'lib', '-lobjc'],
+)
 dep_threads = dependency('threads')
 dep_mettle = declare_dependency(
   include_directories : include_directories('../include'),
-  link_args : ['-L' + mettle_root, '-lmettle', '-Wl,-rpath,' + mettle_root],
+  link_args : ['-L' + mettle_build, '-lmettle'],
 )
 
 objc_args = [
@@ -31,10 +36,20 @@ libmetal = shared_library(
   files('src/foundation.m', 'src/device.m', 'src/commands.m'),
   objc_args : objc_args,
   dependencies : [dep_objc, dep_threads, dep_mettle],
+  install_rpath : '$ORIGIN/mettle',
   install : true,
 )
 
 install_subdir('include', install_dir : get_option('includedir') / 'mettle', strip_directory : true)
+
+pkg = import('pkgconfig')
+pkg.generate(
+  libmetal,
+  name : 'metal',
+  description : 'Metal for Linux on Apple Silicon',
+  subdirs : 'mettle',
+  extra_cflags : ['-fblocks', '-D__arm64__=1', '-include', 'math.h'],
+)
 
 metal_cpp = get_option('metal_cpp')
 if metal_cpp != ''
@@ -45,6 +60,7 @@ if metal_cpp != ''
     cpp_args : ['-std=c++17', '-fblocks', '-D__arm64__=1', '-include', 'math.h'],
     include_directories : include_directories('include', metal_cpp, is_system : true),
     link_with : libmetal,
+    link_args : ['-Wl,-rpath-link,' + mettle_build],
     dependencies : [dep_objc],
   )
 endif

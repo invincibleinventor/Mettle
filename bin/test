@@ -1,0 +1,46 @@
+#!/bin/sh
+# Copyright © 2026 invincibleinventor
+# SPDX-License-Identifier: MIT
+
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+build=${METTLE_BUILD:-$root/build}
+prefix=${PREFIX:-/usr}
+run=$root/bin/run
+out=$build/mesa-build/src/gallium/frontends/mettle
+metallib=$build/src/mlx-metal/mlx/lib/mlx.metallib
+site=$build/stage$(python3 -I -c 'import sys, sysconfig; print(sysconfig.get_path("platlib", vars={"base": sys.argv[1], "platbase": sys.argv[1]}))' "$prefix")
+lib=$build/stage$prefix/${LIBDIR:-lib}
+logs=$build/test-logs
+failed=0
+
+mkdir -p "$logs" "$build/tests"
+
+check() {
+   name=$1
+   shift
+   if "$@" > "$logs/$name.log" 2>&1; then
+      echo "ok   $name"
+   else
+      echo "FAIL $name ($logs/$name.log)"
+      failed=1
+   fi
+}
+
+cxx() {
+   ${CXX:-clang++} -std=c++20 -O2 "$root/mlx/tests/$1.cpp" -o "$build/tests/mlx-$1" \
+      -I "$site/mlx/include" -L "$site/mlx/lib" -lmlx -Wl,-rpath,"$site/mlx/lib" \
+      -Wl,-rpath-link,"$lib" -Wl,-rpath-link,"$lib/mettle"
+}
+
+check vecadd "$out/mettle-vecadd" "$build/vecadd.metallib"
+check mlx-kernels "$out/mettle-mlx-kernels" "$metallib"
+check metal-cpp "$run" "$build/metal-build/metal-cpp-test" "$metallib"
+check mlx-smoke-build cxx smoke
+check mlx-smoke "$run" "$build/tests/mlx-smoke"
+check mlx-llm-ops-build cxx llm_ops
+check mlx-llm-ops "$run" "$build/tests/mlx-llm_ops"
+check python "$run" python3 "$root/mlx/tests/ops.py"
+
+exit $failed

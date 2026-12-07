@@ -33,6 +33,12 @@ enum {
 };
 
 enum {
+   PARAMATTR_CODE_ENTRY = 2,
+   PARAMATTR_GRP_CODE_ENTRY = 3,
+   ATTR_KIND_ALIGNMENT = 1,
+};
+
+enum {
    MODULE_CODE_VERSION = 1,
    MODULE_CODE_TRIPLE = 2,
    MODULE_CODE_DATALAYOUT = 3,
@@ -157,6 +163,12 @@ enum { VST_CODE_ENTRY = 1, VST_CODE_BBENTRY = 2, VST_CODE_FNENTRY = 3 };
 #define CALL_EXPLICIT_TYPE_BIT 15
 #define CALL_FMF_BIT 17
 
+struct attr_group {
+   uint64_t id;
+   uint64_t index;
+   unsigned align;
+};
+
 struct reader {
    struct air_module *m;
    struct air_bitstream bs;
@@ -180,6 +192,9 @@ struct reader {
    struct air_inst **fn_insts;
 
    const char *pending_md_name;
+
+   unsigned num_attr_groups;
+   struct attr_group *attr_groups;
 };
 
 static bool
@@ -226,6 +241,115 @@ pointer_to(struct reader *r, const struct air_type *elem, unsigned as)
    t->elem = elem;
    t->addrspace = as;
    return t;
+}
+
+static unsigned
+group_alignment(const struct air_bs_entry *e)
+{
+   unsigned i = 2;
+   while (i < e->num_ops) {
+      uint64_t kind = e->ops[i++];
+      switch (kind) {
+      case 0:
+      case 5:
+         i++;
+         break;
+      case 1:
+         if (i + 1 < e->num_ops && e->ops[i] == ATTR_KIND_ALIGNMENT)
+            return e->ops[i + 1];
+         i += 2;
+         break;
+      case 3:
+         while (i < e->num_ops && e->ops[i++])
+            ;
+         break;
+      case 4:
+         while (i < e->num_ops && e->ops[i++])
+            ;
+         while (i < e->num_ops && e->ops[i++])
+            ;
+         break;
+      case 6:
+         i += 2;
+         break;
+      default:
+         return 0;
+      }
+   }
+   return 0;
+}
+
+static bool
+read_attr_group_block(struct reader *r)
+{
+   for (;;) {
+      struct air_bs_entry e = air_bs_next(&r->bs);
+      if (e.kind == AIR_BS_END_BLOCK)
+         return true;
+      if (e.kind == AIR_BS_ENTER_BLOCK) {
+         air_bs_skip_block(&r->bs);
+         continue;
+      }
+      if (e.kind != AIR_BS_RECORD)
+         return check_bs(r) && fail(r, "attribute group block ends early");
+      if (e.id != PARAMATTR_GRP_CODE_ENTRY || e.num_ops < 2)
+         continue;
+
+      r->attr_groups = reralloc(r->m, r->attr_groups, struct attr_group, r->num_attr_groups + 1);
+      r->attr_groups[r->num_attr_groups++] = (struct attr_group){
+         .id = e.ops[0],
+         .index = e.ops[1],
+         .align = group_alignment(&e),
+      };
+   }
+}
+
+static bool
+read_attr_block(struct reader *r)
+{
+   struct air_module *m = r->m;
+
+   for (;;) {
+      struct air_bs_entry e = air_bs_next(&r->bs);
+      if (e.kind == AIR_BS_END_BLOCK)
+         return true;
+      if (e.kind == AIR_BS_ENTER_BLOCK) {
+         air_bs_skip_block(&r->bs);
+         continue;
+      }
+      if (e.kind != AIR_BS_RECORD)
+         return check_bs(r) && fail(r, "attribute block ends early");
+      if (e.id != PARAMATTR_CODE_ENTRY)
+         continue;
+
+      m->attr_lists = reralloc(m, m->attr_lists, struct air_attr_list, m->num_attr_lists + 1);
+      struct air_attr_list *list = &m->attr_lists[m->num_attr_lists++];
+      *list = (struct air_attr_list){0};
+
+      for (unsigned i = 0; i < e.num_ops; i++) {
+         for (unsigned g = 0; g < r->num_attr_groups; g++) {
+            const struct attr_group *grp = &r->attr_groups[g];
+            if (grp->id != e.ops[i] || !grp->align || grp->index == 0 ||
+                grp->index > 64)
+               continue;
+            unsigned arg = grp->index - 1;
+            if (arg >= list->num_args) {
+               list->align = rerzalloc(m, list->align, unsigned, list->num_args, arg + 1);
+               list->num_args = arg + 1;
+            }
+            list->align[arg] = grp->align;
+         }
+      }
+   }
+}
+
+unsigned
+air_arg_align(const struct air_module *m, unsigned list, unsigned arg)
+{
+   if (!list || list > m->num_attr_lists)
+      return 0;
+   const struct air_attr_list *l = &m->attr_lists[list - 1];
+   return arg < l->num_args ? l->align[arg] : 0;
 }
 
 static bool
@@ -1372,7 +1496,7 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
       break;
    }
    case FUNC_CODE_INST_CALL: {
-      take(&rc);
+      unsigned paramattr = take(&rc);
       uint64_t cc = take(&rc);
       unsigned fmf = 0;
       if (cc & (1u << CALL_FMF_BIT))
@@ -1412,6 +1536,7 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
       in->tail = cc & (1u << CALL_TAIL_BIT);
       in->flags = fmf;
       in->cc = (cc >> CALL_CCONV_SHIFT) & 0x3ff;
+      in->paramattr = paramattr;
       break;
    }
    case FUNC_CODE_INST_FREEZE: {
@@ -1641,6 +1766,14 @@ read_module_block(struct reader *r)
       if (e.kind == AIR_BS_ENTER_BLOCK) {
          bool ok = true;
          switch (e.id) {
+         case PARAMATTR_GROUP_BLOCK_ID:
+            air_bs_enter(&r->bs, e.id);
+            ok = read_attr_group_block(r);
+            break;
+         case PARAMATTR_BLOCK_ID:
+            air_bs_enter(&r->bs, e.id);
+            ok = read_attr_block(r);
+            break;
          case TYPE_BLOCK_ID_NEW:
             air_bs_enter(&r->bs, e.id);
             ok = read_type_block(r);

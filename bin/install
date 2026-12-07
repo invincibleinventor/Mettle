@@ -1,0 +1,17 @@
+#!/bin/sh
+# Copyright © 2026 invincibleinventor
+# SPDX-License-Identifier: MIT
+
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+build=${METTLE_BUILD:-$root/build}
+
+if [ ! -d "$build/stage" ]; then
+   echo "nothing to install: run bin/build first" >&2
+   exit 1
+fi
+
+dest=${DESTDIR:-/}
+mkdir -p "$dest"
+tar -C "$build/stage" -cf - . | tar -C "$dest" -xf - --no-same-owner

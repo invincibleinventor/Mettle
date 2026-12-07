@@ -1,0 +1,188 @@
+#!/bin/sh
+# Copyright © 2026 invincibleinventor
+# SPDX-License-Identifier: MIT
+
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+build=${METTLE_BUILD:-$root/build}
+prefix=${PREFIX:-/usr}
+libdir=${LIBDIR:-lib}
+downloads=${METTLE_DOWNLOADS:-$build/downloads}
+src=$build/src
+stage=$build/stage
+
+export CC="${CC:-clang}" CXX="${CXX:-clang++}" OBJC="${OBJC:-clang}"
+
+field() {
+   awk -v n="$1" -v f="$2" '$1 == n { print $f }' "$root/bin/sources"
+}
+
+fetch() {
+   mkdir -p "$downloads"
+   while read -r name file url sum; do
+      if [ ! -f "$downloads/$file" ]; then
+         echo "fetching $name"
+         curl -fL --retry 3 -o "$downloads/$file.part" "$url"
+         mv "$downloads/$file.part" "$downloads/$file"
+      fi
+      if ! echo "$sum  $downloads/$file" | sha256sum -c --status -; then
+         echo "$file does not match its checksum in bin/sources" >&2
+         exit 1
+      fi
+   done < "$root/bin/sources"
+}
+
+unpack() {
+   file=$downloads/$(field "$1" 2)
+   sum="$(field "$1" 4)${2:+ $2}"
+   dest=$src/$1
+   if [ -f "$dest/.mettle-source" ] && [ "$(cat "$dest/.mettle-source")" = "$sum" ]; then
+      return 1
+   fi
+   rm -rf "$dest"
+   mkdir -p "$dest"
+   case $file in
+   *.zip | *.whl)
+      python3 -I - "$file" "$dest" <<'EOF'
+import sys, zipfile
+archive, dest = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(archive) as z:
+    for name in z.namelist():
+        if name.startswith("/") or ".." in name.split("/"):
+            sys.exit(f"{archive}: unsafe path {name}")
+    z.extractall(dest)
+EOF
+      ;;
+   *) tar -xf "$file" -C "$dest" --strip-components=1 ;;
+   esac
+   echo "$sum" > "$dest/.mettle-source"
+   return 0
+}
+
+mettle() {
+   mesa=$src/mesa
+   if unpack mesa "$(cat "$root"/mesa/*.patch | sha256sum | cut -c1-64)"; then
+      rm -rf "$build/mesa-build"
+      for p in "$root"/mesa/*.patch; do
+         patch -d "$mesa" -p1 < "$p"
+      done
+   fi
+   ln -sfn "$root/air" "$mesa/src/compiler/air"
+   ln -sfn "$root" "$mesa/src/gallium/frontends/mettle"
+   grep -q "subdir('air')" "$mesa/src/compiler/meson.build" ||
+      sed -i "/^subdir('spirv')$/a subdir('air')" "$mesa/src/compiler/meson.build"
+   grep -q "frontends/mettle" "$mesa/src/gallium/meson.build" ||
+      printf "\nif with_gallium_asahi\n  subdir('frontends/mettle')\nendif\n" >> "$mesa/src/gallium/meson.build"
+
+   if [ ! -f "$build/mesa-build/build.ninja" ]; then
+      meson setup "$build/mesa-build" "$mesa" \
+         --prefix="$prefix" --libdir="$libdir" \
+         --buildtype=release -Db_ndebug=true \
+         -Dplatforms= -Dgallium-drivers=asahi -Dvulkan-drivers= \
+         -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+         -Dgles1=disabled -Dgles2=disabled -Dopengl=false \
+         -Dgallium-va=disabled -Dgallium-rusticl=false -Dvideo-codecs= \
+         -Dllvm=enabled -Dshared-llvm=enabled \
+         -Dmesa-clc=enabled -Dprecomp-compiler=enabled \
+         -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled \
+         -Ddisplay-info=disabled -Dandroid-libbacktrace=disabled \
+         -Dselinux=false -Dperfetto=false -Dsysprof=false \
+         -Dzstd=enabled -Dexpat=enabled -Dshader-cache=enabled
+   fi
+
+   out=src/gallium/frontends/mettle
+   meson compile -C "$build/mesa-build" \
+      "$out/mettle:shared_library" "$out/mettle-vecadd" "$out/mettle-mlx-kernels" \
+      "$out/mettle-compile" "$out/mettle-msl" src/compiler/air/air2nir
+   meson install -C "$build/mesa-build" --no-rebuild --tags mettle --destdir "$stage" > /dev/null
+
+   llvm-as "$root/tests/vecadd.ll" -o "$build/vecadd.bc"
+   python3 -I "$root/tools/metallib.py" -o "$build/vecadd.metallib" "vecadd=$build/vecadd.bc"
+}
+
+objc() {
+   unpack libobjc2 || true
+   unpack robin-map || true
+   cmake -S "$src/libobjc2" -B "$build/objc-build" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release -DTESTS=OFF \
+      -DCMAKE_INSTALL_PREFIX="$build/objc" -DCMAKE_INSTALL_LIBDIR=lib \
+      -DFETCHCONTENT_SOURCE_DIR_ROBINMAP="$src/robin-map" \
+      -DFETCHCONTENT_FULLY_DISCONNECTED=ON > "$build/objc-build.log"
+   cmake --build "$build/objc-build"
+   cmake --install "$build/objc-build" > /dev/null
+   mkdir -p "$stage$prefix/$libdir/mettle"
+   cp -P "$build/objc/lib/libobjc.so".?* "$stage$prefix/$libdir/mettle/"
+}
+
+metal() {
+   unpack metal-cpp || true
+   if [ ! -f "$build/metal-build/build.ninja" ]; then
+      meson setup "$build/metal-build" "$root/metal" \
+         --prefix="$prefix" --libdir="$libdir" \
+         -Dlibobjc_prefix="$build/objc" \
+         -Dmettle_build="$build/mesa-build/src/gallium/frontends/mettle" \
+         -Dmetal_cpp="$src/metal-cpp/metal-cpp"
+   fi
+   meson compile -C "$build/metal-build"
+   meson install -C "$build/metal-build" --no-rebuild --destdir "$stage" > /dev/null
+}
+
+mlx() {
+   if unpack mlx "$(sha256sum < "$root/mlx/linux-metal.patch" | cut -c1-64)"; then
+      patch -d "$src/mlx" -p1 < "$root/mlx/linux-metal.patch"
+   fi
+   for dep in mlx-metal metal-cpp nanobind fmt json; do
+      unpack "$dep" || true
+   done
+
+   metal_lib=$build/metal-build/libMetal.so
+   (
+      cd "$src/mlx"
+      export PYPI_RELEASE=1
+      export MLX_METAL_PREPROCESSOR="$root/tools/metal-preprocess"
+      export CMAKE_BUILD_PARALLEL_LEVEL="${JOBS:-$(nproc)}"
+      export CXXFLAGS="-fblocks -D__arm64__=1 -include math.h -isystem $root/metal/include -isystem $build/objc/include"
+      export CMAKE_ARGS="-G Ninja -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+-DMLX_METAL_METTLE=ON -DMLX_BUILD_METAL=ON -DMLX_BUILD_CPU=OFF \
+-DMLX_BUILD_GGUF=OFF -DMLX_BUILD_PYTHON_STUBS=OFF \
+-DMETAL_LIB=$metal_lib -DFOUNDATION_LIB=$metal_lib -DQUARTZ_LIB=$metal_lib \
+-DMLX_METAL_PATH=$src/mlx-metal/mlx/lib \
+-DFETCHCONTENT_SOURCE_DIR_METAL_CPP=$src/metal-cpp/metal-cpp \
+-DFETCHCONTENT_SOURCE_DIR_NANOBIND=$src/nanobind \
+-DFETCHCONTENT_SOURCE_DIR_FMT=$src/fmt \
+-DFETCHCONTENT_SOURCE_DIR_JSON=$src/json \
+-DFETCHCONTENT_FULLY_DISCONNECTED=ON"
+      rm -rf "$build/dist"
+      python3 -m build --wheel --no-isolation --skip-dependency-check --outdir "$build/dist"
+   )
+   site=$(python3 -I -c 'import sys, sysconfig; print(sysconfig.get_path("platlib", vars={"base": sys.argv[1], "platbase": sys.argv[1]}))' "$prefix")
+   python3 -I - "$stage$site" <<'EOF'
+import csv, glob, os, sys
+site = sys.argv[1]
+for record in glob.glob(os.path.join(site, "mlx-*.dist-info", "RECORD")):
+    with open(record, newline="") as f:
+        for row in csv.reader(f):
+            path = os.path.normpath(os.path.join(site, row[0]))
+            if os.path.isfile(path) or os.path.islink(path):
+                os.remove(path)
+EOF
+   rm -rf "$stage$site/mlx" "$stage$site"/mlx-*.dist-info
+   python3 -m installer --destdir="$stage" --prefix="$prefix" "$build/dist"/mlx-*.whl
+}
+
+if [ $# -eq 0 ]; then
+   set -- mettle objc metal mlx
+fi
+
+fetch
+mkdir -p "$src" "$stage"
+for step in "$@"; do
+   case $step in
+   mettle | objc | metal | mlx) "$step" ;;
+   *)
+      echo "usage: $0 [mettle] [objc] [metal] [mlx]" >&2
+      exit 2
+      ;;
+   esac
+done

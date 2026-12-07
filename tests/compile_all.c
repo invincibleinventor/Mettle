@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -142,6 +143,8 @@ main(int argc, char **argv)
 
    struct result *results = NULL;
    unsigned count = 0, next = 0;
+
+   setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0});
 
    for (;;) {
       int fds[2];
